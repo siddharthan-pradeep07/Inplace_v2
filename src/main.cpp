@@ -1,27 +1,22 @@
 #include <Arduino.h>
 #include <Wire.h>
-#include <Adafruit_GFX.h>
-#include <Adafruit_SSD1306.h>
+#include <U8g2lib.h>
 #include <Adafruit_TCS34725.h>
 
 const int joystickXPin = D0;
 const int joystickYPin = D1;
 const int buttonPin = D2;
 const int speakerPin = D6;
-const int ledPin = D7;
-
-const int screenWidth = 128;
-const int screenHeight = 64;
-const uint8_t oledAddress = 0x3C;
+const int ledPin = D8;
 
 const int displayRefreshIntervalMs = 100;
 const int serialPrintIntervalMs = 500;
 
-Adafruit_SSD1306 display(screenWidth, screenHeight, &Wire, -1);
+U8G2_SSD1306_128X64_NONAME_F_HW_I2C display(U8G2_R0, U8X8_PIN_NONE);
 Adafruit_TCS34725 colorSensor = Adafruit_TCS34725(TCS34725_INTEGRATIONTIME_50MS, TCS34725_GAIN_4X);
 
-bool oledFound = false;
 bool colorSensorFound = false;
+bool tonePlaying = false;
 
 uint16_t rawRed = 0;
 uint16_t rawGreen = 0;
@@ -30,21 +25,6 @@ uint16_t rawClear = 0;
 
 unsigned long lastDisplayUpdateTime = 0;
 unsigned long lastSerialPrintTime = 0;
-
-void scanI2cDevices() {
-  Serial.println("I2C scan:");
-  int deviceCount = 0;
-  for (uint8_t address = 1; address < 127; address++) {
-    Wire.beginTransmission(address);
-    if (Wire.endTransmission() == 0) {
-      Serial.printf("  found device at 0x%02X\n", address);
-      deviceCount++;
-    }
-  }
-  if (deviceCount == 0) {
-    Serial.println("  no devices found");
-  }
-}
 
 void playBeep(int frequency, int durationMs) {
   tone(speakerPin, frequency);
@@ -68,6 +48,10 @@ const char* getDominantColorName(uint8_t red, uint8_t green, uint8_t blue) {
   return "BLUE";
 }
 
+void drawLine(int y, const char* text) {
+  display.drawStr(0, y, text);
+}
+
 void setup() {
   Serial.begin(115200);
   delay(1500);
@@ -82,25 +66,18 @@ void setup() {
   analogReadResolution(12);
 
   Wire.begin();
-  scanI2cDevices();
-
-  oledFound = display.begin(SSD1306_SWITCHCAPVCC, oledAddress);
-  Serial.println(oledFound ? "OLED: OK" : "OLED: not found");
+  display.begin();
+  display.setFont(u8g2_font_6x10_tf);
 
   colorSensorFound = colorSensor.begin();
   Serial.println(colorSensorFound ? "TCS34725: OK" : "TCS34725: not found");
 
-  if (oledFound) {
-    display.clearDisplay();
-    display.setTextColor(SSD1306_WHITE);
-    display.setTextSize(2);
-    display.setCursor(10, 10);
-    display.println("HW TEST");
-    display.setTextSize(1);
-    display.setCursor(10, 40);
-    display.println(colorSensorFound ? "Sensor OK" : "Sensor missing");
-    display.display();
-  }
+  display.clearBuffer();
+  display.setFont(u8g2_font_ncenB14_tr);
+  display.drawStr(10, 30, "HW TEST");
+  display.setFont(u8g2_font_6x10_tf);
+  display.drawStr(10, 50, colorSensorFound ? "Sensor OK" : "Sensor missing");
+  display.sendBuffer();
 
   for (int blinkCount = 0; blinkCount < 3; blinkCount++) {
     digitalWrite(ledPin, HIGH);
@@ -118,15 +95,21 @@ void setup() {
 
 void loop() {
   bool buttonPressed = (digitalRead(buttonPin) == LOW);
-  int joystickX = analogRead(joystickXPin);
-  int joystickY = analogRead(joystickYPin);
+  int rawJoystickX = analogRead(joystickXPin);
+  int rawJoystickY = analogRead(joystickYPin);
+  int joystickX = 4095 - rawJoystickY;
+  int joystickY = rawJoystickX;
 
   if (buttonPressed) {
     digitalWrite(ledPin, HIGH);
     tone(speakerPin, map(joystickX, 0, 4095, 300, 2000));
+    tonePlaying = true;
   } else {
     digitalWrite(ledPin, LOW);
-    noTone(speakerPin);
+    if (tonePlaying) {
+      noTone(speakerPin);
+      tonePlaying = false;
+    }
   }
 
   if (millis() - lastDisplayUpdateTime < displayRefreshIntervalMs) {
@@ -149,41 +132,39 @@ void loop() {
     lux = colorSensor.calculateLux(rawRed, rawGreen, rawBlue);
   }
 
-  if (oledFound) {
-    const int boxX = 88;
-    const int boxY = 0;
-    const int boxWidth = 40;
-    const int boxHeight = 40;
+  const int boxX = 88;
+  const int boxY = 0;
+  const int boxWidth = 40;
+  const int boxHeight = 40;
+  char lineBuffer[32];
 
-    display.clearDisplay();
-    display.setTextSize(1);
-    display.setTextColor(SSD1306_WHITE);
+  display.clearBuffer();
+  display.setFont(u8g2_font_6x10_tf);
 
-    display.setCursor(0, 0);
-    display.printf("X:%4d", joystickX);
-    display.setCursor(0, 9);
-    display.printf("Y:%4d", joystickY);
-    display.setCursor(0, 18);
-    display.printf("BTN:%s", buttonPressed ? "DOWN" : "UP");
-    display.setCursor(0, 27);
-    display.printf("LED:%s", buttonPressed ? "ON" : "OFF");
+  snprintf(lineBuffer, sizeof(lineBuffer), "X:%4d", joystickX);
+  drawLine(9, lineBuffer);
+  snprintf(lineBuffer, sizeof(lineBuffer), "Y:%4d", joystickY);
+  drawLine(19, lineBuffer);
+  snprintf(lineBuffer, sizeof(lineBuffer), "BTN:%s", buttonPressed ? "DOWN" : "UP");
+  drawLine(29, lineBuffer);
+  snprintf(lineBuffer, sizeof(lineBuffer), "LED:%s", buttonPressed ? "ON" : "OFF");
+  drawLine(39, lineBuffer);
 
-    display.drawRect(boxX, boxY, boxWidth, boxHeight, SSD1306_WHITE);
-    int dotX = map(joystickX, 0, 4095, boxX + 3, boxX + boxWidth - 4);
-    int dotY = map(joystickY, 0, 4095, boxY + 3, boxY + boxHeight - 4);
-    display.fillCircle(dotX, dotY, 3, SSD1306_WHITE);
+  display.drawFrame(boxX, boxY, boxWidth, boxHeight);
+  int dotX = map(joystickX, 0, 4095, boxX + 3, boxX + boxWidth - 4);
+  int dotY = map(joystickY, 0, 4095, boxY + 3, boxY + boxHeight - 4);
+  display.drawDisc(dotX, dotY, 3);
 
-    display.drawLine(0, 43, 127, 43, SSD1306_WHITE);
-    display.setCursor(0, 46);
-    if (colorSensorFound) {
-      display.printf("R%3d G%3d B%3d", red, green, blue);
-      display.setCursor(0, 55);
-      display.printf("%s %uK %ulx", getDominantColorName(red, green, blue), colorTemperature, lux);
-    } else {
-      display.print("TCS34725 not found");
-    }
-    display.display();
+  display.drawHLine(0, 43, 128);
+  if (colorSensorFound) {
+    snprintf(lineBuffer, sizeof(lineBuffer), "R%3d G%3d B%3d", red, green, blue);
+    drawLine(53, lineBuffer);
+    snprintf(lineBuffer, sizeof(lineBuffer), "%s %uK %ulx", getDominantColorName(red, green, blue), colorTemperature, lux);
+    drawLine(63, lineBuffer);
+  } else {
+    drawLine(53, "TCS34725 not found");
   }
+  display.sendBuffer();
 
   if (millis() - lastSerialPrintTime >= serialPrintIntervalMs) {
     lastSerialPrintTime = millis();
