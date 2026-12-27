@@ -1,6 +1,7 @@
 #include <Arduino.h>
 #include <Wire.h>
 #include <stdarg.h>
+#include <math.h>
 #include <U8g2lib.h>
 #include <Adafruit_TCS34725.h>
 
@@ -8,16 +9,18 @@ const int joystickXPin = D0;
 const int joystickYPin = D1;
 const int buttonPin = D2;
 const int speakerPin = D6;
+const int torchPin = D7;
 const int ledPin = D8;
-const int led2pin = D7;
 
 const int screenWidth = 128;
 const int screenHeight = 64;
+const int headerHeight = 9;
 const int frameIntervalMs = 33;
 const int joystickThreshold = 900;
 const int joystickDeadZone = 250;
-const int longPressMs = 700;
-const int menuRepeatMs = 220;
+const int longPressMs = 800;
+const int directionDelayMs = 350;
+const int directionRepeatMs = 140;
 
 U8G2_SSD1306_128X64_NONAME_F_HW_I2C display(U8G2_R0, U8X8_PIN_NONE);
 Adafruit_TCS34725 colorSensor = Adafruit_TCS34725(TCS34725_INTEGRATIONTIME_50MS, TCS34725_GAIN_4X);
@@ -35,12 +38,18 @@ int centerX = 1911;
 int centerY = 2184;
 int stickX = 0;
 int stickY = 0;
+int stickEventX = 0;
+int stickEventY = 0;
+bool directionHeld = false;
+unsigned long directionNextTime = 0;
 bool buttonDown = false;
 bool buttonPressedEvent = false;
 bool buttonLongEvent = false;
 bool longPressHandled = false;
 unsigned long buttonPressStart = 0;
 
+bool soundEnabled = true;
+int contrastLevel = 255;
 bool continuousTone = false;
 unsigned long ledOffTime = 0;
 unsigned long lastFrameTime = 0;
@@ -68,12 +77,35 @@ void calibrateStick() {
   centerY = sumY / 32;
 }
 
+bool stickUp() { return stickY < -joystickThreshold; }
+bool stickDown() { return stickY > joystickThreshold; }
+bool stickLeft() { return stickX < -joystickThreshold; }
+bool stickRight() { return stickX > joystickThreshold; }
+
 void updateInput() {
   int x;
   int y;
   readStick(x, y);
   stickX = x - centerX;
   stickY = y - centerY;
+
+  stickEventX = 0;
+  stickEventY = 0;
+  bool active = stickUp() || stickDown() || stickLeft() || stickRight();
+  if (active) {
+    if (!directionHeld || millis() >= directionNextTime) {
+      unsigned long waitMs = directionHeld ? directionRepeatMs : directionDelayMs;
+      directionHeld = true;
+      directionNextTime = millis() + waitMs;
+      if (abs(stickX) > abs(stickY)) {
+        stickEventX = stickX > 0 ? 1 : -1;
+      } else {
+        stickEventY = stickY > 0 ? 1 : -1;
+      }
+    }
+  } else {
+    directionHeld = false;
+  }
 
   bool nowDown = (digitalRead(buttonPin) == LOW);
   buttonPressedEvent = nowDown && !buttonDown;
@@ -89,18 +121,19 @@ void updateInput() {
   buttonDown = nowDown;
 }
 
-bool stickUp() { return stickY < -joystickThreshold; }
-bool stickDown() { return stickY > joystickThreshold; }
-bool stickLeft() { return stickX < -joystickThreshold; }
-bool stickRight() { return stickX > joystickThreshold; }
-
 void beep(int frequency, int durationMs) {
+  if (!soundEnabled) {
+    return;
+  }
   tone(speakerPin, frequency);
   delay(durationMs);
   noTone(speakerPin);
 }
 
 void startTone(int frequency) {
+  if (!soundEnabled) {
+    return;
+  }
   tone(speakerPin, frequency);
   continuousTone = true;
 }
@@ -123,6 +156,10 @@ void flashLed(int durationMs) {
   ledOffTime = millis() + durationMs;
 }
 
+void setTorch(int level) {
+  analogWrite(torchPin, constrain(level, 0, 255));
+}
+
 void drawText(int x, int y, const char* format, ...) {
   char buffer[40];
   va_list arguments;
@@ -137,15 +174,36 @@ void drawCentered(int y, const char* text) {
   display.drawStr(x, y, text);
 }
 
-void drawGameOver(int score) {
-  char buffer[24];
-  snprintf(buffer, sizeof(buffer), "Score: %d", score);
+void drawHeader(const char* title, const char* rightText) {
+  display.setDrawColor(1);
+  display.drawBox(0, 0, screenWidth, headerHeight);
+  display.setDrawColor(0);
+  display.setFont(u8g2_font_5x7_tr);
+  display.drawStr(3, 7, title);
+  display.drawStr(screenWidth - display.getStrWidth(rightText) - 3, 7, rightText);
+  display.setDrawColor(1);
+}
+
+void drawTriangleOutline(int x0, int y0, int x1, int y1, int x2, int y2) {
+  display.drawLine(x0, y0, x1, y1);
+  display.drawLine(x1, y1, x2, y2);
+  display.drawLine(x2, y2, x0, y0);
+}
+
+void drawGameOver(const char* title, int score, int best) {
+  char buffer[32];
   display.clearBuffer();
+  drawHeader(title, "GAME OVER");
+  display.drawRFrame(8, 14, 112, 48, 4);
   display.setFont(u8g2_font_ncenB10_tr);
-  drawCentered(22, "GAME OVER");
+  drawCentered(32, "GAME OVER");
   display.setFont(u8g2_font_6x10_tf);
-  drawCentered(40, buffer);
-  drawCentered(58, "Press to retry");
+  snprintf(buffer, sizeof(buffer), "SCORE %d  BEST %d", score, best);
+  drawCentered(46, buffer);
+  if ((millis() / 500) % 2 == 0) {
+    display.setFont(u8g2_font_5x7_tr);
+    drawCentered(58, "PRESS TO RETRY");
+  }
   display.sendBuffer();
 }
 
@@ -156,11 +214,11 @@ void readSensor() {
 }
 
 int normalizeColor(uint16_t channel) {
-  if (rawClear == 0) {
+  uint16_t brightest = max(rawRed, max(rawGreen, rawBlue));
+  if (brightest == 0) {
     return 0;
   }
-  int value = (long)channel * 255 / rawClear;
-  return value > 255 ? 255 : value;
+  return (long)channel * 255 / brightest;
 }
 
 int detectColor() {
@@ -198,10 +256,117 @@ uint16_t readLux() {
   return colorSensor.calculateLux(rawRed, rawGreen, rawBlue);
 }
 
+const int dotTextRows = 6;
+const int dotTextMaxColumns = 32;
+
+struct DotText {
+  bool pixels[dotTextRows][dotTextMaxColumns];
+  int firstColumn;
+  int lastColumn;
+};
+
+DotText titleDots;
+DotText versionDots;
+
+void prepareDotText(DotText &target, const char* text) {
+  memset(target.pixels, 0, sizeof(target.pixels));
+  display.clearBuffer();
+  display.setFont(u8g2_font_4x6_tr);
+  display.setFontPosTop();
+  display.drawStr(0, 0, text);
+  display.setFontPosBaseline();
+  uint8_t* buffer = display.getBufferPtr();
+  target.firstColumn = dotTextMaxColumns;
+  target.lastColumn = 0;
+  for (int row = 0; row < dotTextRows; row++) {
+    for (int column = 0; column < dotTextMaxColumns; column++) {
+      bool lit = (buffer[(row / 8) * screenWidth + column] >> (row % 8)) & 1;
+      target.pixels[row][column] = lit;
+      if (lit) {
+        if (column < target.firstColumn) {
+          target.firstColumn = column;
+        }
+        if (column > target.lastColumn) {
+          target.lastColumn = column;
+        }
+      }
+    }
+  }
+  display.clearBuffer();
+}
+
+void drawDotText(const DotText &source, int left, int top, int cell, int revealColumns) {
+  for (int row = 0; row < dotTextRows; row++) {
+    int shift = (dotTextRows - 1 - row) / 2;
+    for (int column = source.firstColumn; column <= source.lastColumn; column++) {
+      int dotX = left + (column - source.firstColumn + shift) * cell;
+      int dotY = top + row * cell;
+      bool revealed = (column - source.firstColumn) < revealColumns;
+      if (source.pixels[row][column] && revealed) {
+        display.drawBox(dotX, dotY, cell - 1, cell - 1);
+      } else {
+        display.drawPixel(dotX + (cell - 1) / 2, dotY + (cell - 1) / 2);
+      }
+    }
+  }
+}
+
+void showSplash() {
+  prepareDotText(titleDots, "INPLACE");
+  prepareDotText(versionDots, "V2");
+  const int titleCell = 4;
+  const int versionCell = 3;
+  const int totalSteps = 60;
+  const char* lineOne = "RETRO-FUTURE OS";
+  const char* lineTwo = "CORE ONLINE";
+  int titleCells = titleDots.lastColumn - titleDots.firstColumn + 3;
+  int versionCells = versionDots.lastColumn - versionDots.firstColumn + 3;
+  int titleLeft = (screenWidth - (titleCells * titleCell - 1)) / 2;
+  int versionLeft = 121 - (versionCells * versionCell - 1);
+
+  for (int step = 0; step <= totalSteps; step++) {
+    char typed[20];
+    display.clearBuffer();
+    display.drawRFrame(0, 0, screenWidth, screenHeight, 3);
+    display.drawRFrame(2, 2, screenWidth - 4, screenHeight - 4, 2);
+    drawDotText(titleDots, titleLeft, 8, titleCell, step - 2);
+    drawDotText(versionDots, versionLeft, 34, versionCell, step - 28);
+
+    display.setFont(u8g2_font_4x6_tr);
+    int typedOne = constrain(step - 30, 0, (int)strlen(lineOne));
+    snprintf(typed, sizeof(typed), "%.*s", typedOne, lineOne);
+    display.drawStr(8, 42, typed);
+    int typedTwo = constrain(step - 40, 0, (int)strlen(lineTwo));
+    snprintf(typed, sizeof(typed), "%.*s", typedTwo, lineTwo);
+    display.drawStr(8, 50, typed);
+
+    display.drawFrame(8, 54, 112, 6);
+    display.drawBox(10, 56, step * 108 / totalSteps, 2);
+    display.sendBuffer();
+
+    if (step == 30) {
+      beep(880, 25);
+    }
+    delay(10);
+  }
+  beep(523, 70);
+  beep(659, 70);
+  beep(784, 70);
+  beep(1047, 140);
+  delay(400);
+}
+
 bool scannerHold = false;
 
 void scannerInit() {
   scannerHold = false;
+}
+
+void drawColorBar(int x, int y, const char* label, int value) {
+  display.setFont(u8g2_font_5x7_tr);
+  display.drawStr(x, y + 8, label);
+  display.drawFrame(x + 9, y, 46, 10);
+  display.drawBox(x + 11, y + 2, value * 42 / 255, 6);
 }
 
 void scannerUpdate() {
@@ -217,16 +382,18 @@ void scannerUpdate() {
   uint16_t temperature = colorSensorFound ? colorSensor.calculateColorTemperature_dn40(rawRed, rawGreen, rawBlue, rawClear) : 0;
 
   display.clearBuffer();
-  display.setFont(u8g2_font_6x10_tf);
-  display.drawStr(0, 9, "COLOR SCANNER");
-  if (scannerHold) {
-    display.drawStr(98, 9, "HOLD");
-  }
-  display.setFont(u8g2_font_ncenB14_tr);
-  drawCentered(34, colorLabels[detected]);
-  display.setFont(u8g2_font_6x10_tf);
-  drawText(0, 48, "R%3d G%3d B%3d", normalizeColor(rawRed), normalizeColor(rawGreen), normalizeColor(rawBlue));
-  drawText(0, 60, "%uK  %ulx", temperature, readLux());
+  drawHeader("COLOR SCAN", scannerHold ? "HOLD" : "LIVE");
+  display.setFont(u8g2_font_ncenB10_tr);
+  display.drawStr(4, 28, colorLabels[detected]);
+  display.setFont(u8g2_font_5x7_tr);
+  drawText(4, 42, "%uK", temperature);
+  drawText(4, 51, "%u lx", readLux());
+  display.setFont(u8g2_font_4x6_tr);
+  display.drawStr(4, 62, "PRESS: HOLD");
+  display.drawVLine(62, 11, 52);
+  drawColorBar(68, 13, "R", normalizeColor(rawRed));
+  drawColorBar(68, 29, "G", normalizeColor(rawGreen));
+  drawColorBar(68, 45, "B", normalizeColor(rawBlue));
   display.sendBuffer();
 }
 
@@ -234,6 +401,7 @@ const int matchDurationMs = 30000;
 const int matchHoldMs = 500;
 int matchTarget = -1;
 int matchScore = 0;
+int matchBest = 0;
 bool matchOver = false;
 unsigned long matchEndTime = 0;
 unsigned long matchHoldStart = 0;
@@ -258,7 +426,7 @@ void matchInit() {
 
 void matchUpdate() {
   if (matchOver) {
-    drawGameOver(matchScore);
+    drawGameOver("COLOR MATCH", matchScore, matchBest);
     if (buttonPressedEvent) {
       matchInit();
     }
@@ -287,29 +455,37 @@ void matchUpdate() {
 
   if (millis() >= matchEndTime) {
     matchOver = true;
+    if (matchScore > matchBest) {
+      matchBest = matchScore;
+    }
     playGameOverTone();
     return;
   }
 
   long timeLeft = matchEndTime - millis();
-  int holdWidth = matchHoldStart == 0 ? 0 : (millis() - matchHoldStart) * 128 / matchHoldMs;
-  holdWidth = constrain(holdWidth, 0, 128);
+  int holdWidth = matchHoldStart == 0 ? 0 : (millis() - matchHoldStart) * 124 / matchHoldMs;
+  holdWidth = constrain(holdWidth, 0, 124);
+  char scoreText[16];
+  snprintf(scoreText, sizeof(scoreText), "SCORE %d", matchScore);
 
   display.clearBuffer();
-  display.setFont(u8g2_font_6x10_tf);
-  drawText(0, 9, "COLOR MATCH   Score:%d", matchScore);
+  drawHeader("COLOR MATCH", scoreText);
+  display.setFont(u8g2_font_5x7_tr);
+  display.drawStr(4, 19, "FIND:");
+  drawText(70, 19, "SEE:%s", colorLabels[detected]);
+  display.drawRFrame(8, 23, 112, 24, 5);
   display.setFont(u8g2_font_ncenB14_tr);
-  drawCentered(32, colorLabels[matchTarget]);
-  display.setFont(u8g2_font_6x10_tf);
-  drawText(0, 46, "Seeing: %s", colorLabels[detected]);
-  display.drawFrame(0, 50, 128, 6);
-  display.drawBox(0, 50, holdWidth, 6);
-  display.drawBox(0, 60, (int)(timeLeft * 128 / matchDurationMs), 3);
+  drawCentered(42, colorLabels[matchTarget]);
+  display.drawFrame(1, 50, 126, 6);
+  display.drawBox(2, 51, holdWidth, 4);
+  display.drawFrame(1, 58, 126, 5);
+  display.drawBox(2, 59, (int)(timeLeft * 124 / matchDurationMs), 3);
   display.sendBuffer();
 }
 
 bool thereminOn = true;
 int lastFrequency = 0;
+float thereminPhase = 0;
 
 void thereminInit() {
   thereminOn = true;
@@ -331,6 +507,7 @@ void thereminUpdate() {
       lastFrequency = frequency;
     }
     digitalWrite(ledPin, HIGH);
+    thereminPhase += 0.45;
   } else {
     stopTone();
     lastFrequency = 0;
@@ -338,20 +515,395 @@ void thereminUpdate() {
   }
 
   display.clearBuffer();
-  display.setFont(u8g2_font_6x10_tf);
-  display.drawStr(0, 9, "THEREMIN");
-  display.drawStr(80, 9, thereminOn ? "SOUND ON" : "MUTED");
-  display.drawFrame(0, 16, 128, 10);
-  display.drawBox(0, 16, map(lux, 0, 600, 0, 128), 10);
-  drawText(0, 42, "Pitch: %d Hz", frequency);
-  drawText(0, 54, "Light: %d lx", lux);
+  drawHeader("THEREMIN", thereminOn ? "SOUND" : "MUTED");
+  float waveSpeed = 0.05 + frequency / 2000.0 * 0.35;
+  int previousY = 28;
+  for (int x = 0; x < screenWidth; x++) {
+    int y = 28 + (thereminOn ? (int)(11 * sin(x * waveSpeed + thereminPhase)) : 0);
+    if (x > 0) {
+      display.drawLine(x - 1, previousY, x, y);
+    }
+    previousY = y;
+  }
+  display.drawFrame(1, 44, 126, 7);
+  display.drawBox(2, 45, map(lux, 0, 600, 0, 124), 5);
+  display.setFont(u8g2_font_5x7_tr);
+  drawText(2, 62, "%d Hz", frequency);
+  char luxText[16];
+  snprintf(luxText, sizeof(luxText), "%d lx", lux);
+  display.drawStr(screenWidth - display.getStrWidth(luxText) - 2, 62, luxText);
   display.sendBuffer();
 }
 
+const int torchModeCount = 4;
+const char* torchModeNames[] = {"STEADY", "STROBE", "SOS", "PULSE"};
+const int sosPattern[] = {1, 1, 1, 1, 1, 3, 3, 1, 3, 1, 3, 3, 1, 1, 1, 1, 1, 7};
+const int sosPatternLength = 18;
+const int sosUnitMs = 150;
+bool torchOn = true;
+int torchMode = 0;
+int torchLevel = 255;
+int torchSosIndex = 0;
+unsigned long torchTimer = 0;
+
+void torchInit() {
+  torchOn = true;
+  torchSosIndex = 0;
+  torchTimer = millis();
+}
+
+void torchUpdate() {
+  if (buttonPressedEvent) {
+    torchOn = !torchOn;
+    beep(torchOn ? 1500 : 900, 25);
+  }
+  if (stickEventX != 0) {
+    torchMode = (torchMode + stickEventX + torchModeCount) % torchModeCount;
+    torchSosIndex = 0;
+    torchTimer = millis();
+    beep(1100, 10);
+  }
+  if (stickEventY != 0) {
+    torchLevel = constrain(torchLevel - stickEventY * 25, 15, 255);
+  }
+
+  int output = 0;
+  if (torchOn) {
+    if (torchMode == 0) {
+      output = torchLevel;
+    } else if (torchMode == 1) {
+      output = ((millis() / 80) % 2 == 0) ? torchLevel : 0;
+    } else if (torchMode == 2) {
+      if (millis() - torchTimer >= (unsigned long)(sosPattern[torchSosIndex] * sosUnitMs)) {
+        torchSosIndex = (torchSosIndex + 1) % sosPatternLength;
+        torchTimer = millis();
+      }
+      output = (torchSosIndex % 2 == 0) ? torchLevel : 0;
+    } else {
+      float wave = (sin((millis() % 2000) / 2000.0 * TWO_PI - HALF_PI) + 1.0) / 2.0;
+      output = (int)(torchLevel * wave);
+    }
+  }
+  setTorch(output);
+  digitalWrite(ledPin, output > 0 ? HIGH : LOW);
+
+  const int bulbX = 30;
+  const int bulbY = 33;
+  display.clearBuffer();
+  drawHeader("TORCH", torchModeNames[torchMode]);
+  if (output > 0) {
+    display.drawDisc(bulbX, bulbY, 11);
+    int rayLength = 3 + output / 60;
+    for (int ray = 0; ray < 8; ray++) {
+      if (ray == 2) {
+        continue;
+      }
+      float angle = ray * PI / 4;
+      display.drawLine(bulbX + cos(angle) * 15, bulbY + sin(angle) * 15, bulbX + cos(angle) * (15 + rayLength), bulbY + sin(angle) * (15 + rayLength));
+    }
+  } else {
+    display.drawCircle(bulbX, bulbY, 11);
+  }
+  display.drawBox(bulbX - 4, bulbY + 12, 9, 4);
+  display.drawBox(bulbX - 3, bulbY + 16, 7, 2);
+
+  display.setFont(u8g2_font_5x7_tr);
+  display.drawStr(64, 22, "BRIGHTNESS");
+  display.drawFrame(64, 25, 58, 8);
+  display.drawBox(66, 27, torchLevel * 54 / 255, 4);
+  display.setFont(u8g2_font_ncenB14_tr);
+  display.drawStr(64, 54, torchOn ? "ON" : "OFF");
+  display.setFont(u8g2_font_4x6_tr);
+  drawCentered(63, "L/R MODE  U/D LEVEL");
+  display.sendBuffer();
+}
+
+bool stopwatchRunning = false;
+unsigned long stopwatchStart = 0;
+unsigned long stopwatchElapsed = 0;
+unsigned long lapTimes[3];
+int lapCount = 0;
+int lapNumber = 0;
+
+void formatTime(unsigned long milliseconds, char* buffer, size_t size) {
+  unsigned long minutes = milliseconds / 60000;
+  unsigned long seconds = (milliseconds / 1000) % 60;
+  unsigned long hundredths = (milliseconds / 10) % 100;
+  snprintf(buffer, size, "%02lu:%02lu.%02lu", minutes, seconds, hundredths);
+}
+
+void stopwatchInit() {
+  stopwatchRunning = false;
+  stopwatchElapsed = 0;
+  lapCount = 0;
+  lapNumber = 0;
+}
+
+void stopwatchUpdate() {
+  if (buttonPressedEvent) {
+    if (stopwatchRunning) {
+      stopwatchElapsed += millis() - stopwatchStart;
+      stopwatchRunning = false;
+      beep(800, 30);
+    } else {
+      stopwatchStart = millis();
+      stopwatchRunning = true;
+      beep(1400, 30);
+    }
+  }
+  unsigned long total = stopwatchRunning ? stopwatchElapsed + millis() - stopwatchStart : stopwatchElapsed;
+  if (stickEventY < 0 && stopwatchRunning) {
+    lapTimes[2] = lapTimes[1];
+    lapTimes[1] = lapTimes[0];
+    lapTimes[0] = total;
+    lapCount = min(lapCount + 1, 3);
+    lapNumber++;
+    beep(1800, 15);
+    flashLed(80);
+  }
+  if (stickEventY > 0 && !stopwatchRunning) {
+    stopwatchElapsed = 0;
+    total = 0;
+    lapCount = 0;
+    lapNumber = 0;
+    beep(500, 30);
+  }
+
+  char timeText[16];
+  char minutesSeconds[6];
+  formatTime(total, timeText, sizeof(timeText));
+  strncpy(minutesSeconds, timeText, 5);
+  minutesSeconds[5] = '\0';
+
+  display.clearBuffer();
+  drawHeader("STOPWATCH", stopwatchRunning ? "RUN" : "STOP");
+  display.setFont(u8g2_font_logisoso20_tr);
+  display.drawStr(8, 36, minutesSeconds);
+  int secondsWidth = display.getStrWidth(minutesSeconds);
+  display.setFont(u8g2_font_helvB10_tr);
+  display.drawStr(8 + secondsWidth + 3, 36, timeText + 5);
+  display.setFont(u8g2_font_5x7_tr);
+  for (int lap = 0; lap < lapCount; lap++) {
+    char lapText[16];
+    formatTime(lapTimes[lap], lapText, sizeof(lapText));
+    drawText(8, 46 + lap * 8, "LAP %d  %s", lapNumber - lap, lapText);
+  }
+  if (lapCount == 0) {
+    display.setFont(u8g2_font_4x6_tr);
+    display.drawStr(8, 56, "UP: LAP   DOWN: RESET");
+  }
+  display.sendBuffer();
+}
+
+const int diceSidesOptions[] = {6, 20, 100, 2};
+const char* diceNames[] = {"D6", "D20", "D100", "COIN"};
+const int diceOptionCount = 4;
+const int dicePipMasks[] = {0x000, 0x010, 0x101, 0x111, 0x145, 0x155, 0x16D};
+int diceOption = 0;
+int diceValue = 1;
+bool diceRolling = false;
+unsigned long diceRollEnd = 0;
+unsigned long diceNextTick = 0;
+
+void diceInit() {
+  diceOption = 0;
+  diceValue = 1;
+  diceRolling = false;
+}
+
+void diceUpdate() {
+  int sides = diceSidesOptions[diceOption];
+  if (stickEventX != 0 && !diceRolling) {
+    diceOption = (diceOption + stickEventX + diceOptionCount) % diceOptionCount;
+    sides = diceSidesOptions[diceOption];
+    diceValue = 1;
+    beep(1000, 10);
+  }
+  if (buttonPressedEvent && !diceRolling) {
+    diceRolling = true;
+    diceRollEnd = millis() + 900;
+    diceNextTick = 0;
+  }
+  if (diceRolling) {
+    if (millis() >= diceNextTick) {
+      diceValue = random(1, sides + 1);
+      diceNextTick = millis() + 60 + (millis() + 400 > diceRollEnd ? 80 : 0);
+      beep(700 + random(500), 5);
+    }
+    if (millis() >= diceRollEnd) {
+      diceRolling = false;
+      beep(1600, 40);
+      flashLed(150);
+    }
+  }
+
+  display.clearBuffer();
+  drawHeader("DICE", diceNames[diceOption]);
+  if (sides == 6) {
+    display.drawRFrame(44, 14, 40, 40, 7);
+    for (int index = 0; index < 9; index++) {
+      if (dicePipMasks[diceValue] & (1 << index)) {
+        display.drawDisc(54 + (index % 3) * 10, 24 + (index / 3) * 10, 3);
+      }
+    }
+  } else if (sides == 2) {
+    display.drawCircle(64, 34, 20);
+    display.drawCircle(64, 34, 17);
+    display.setFont(u8g2_font_ncenB14_tr);
+    drawCentered(40, diceValue == 1 ? "H" : "T");
+    display.setFont(u8g2_font_5x7_tr);
+    drawCentered(61, diceValue == 1 ? "HEADS" : "TAILS");
+  } else {
+    char numberText[8];
+    snprintf(numberText, sizeof(numberText), "%d", diceValue);
+    display.drawRFrame(30, 14, 68, 40, 7);
+    display.setFont(u8g2_font_logisoso20_tr);
+    drawCentered(44, numberText);
+  }
+  display.setFont(u8g2_font_4x6_tr);
+  if (sides != 2) {
+    drawCentered(63, "L/R TYPE   PRESS ROLL");
+  }
+  display.sendBuffer();
+}
+
+const int pianoNoteCount = 8;
+const int pianoFrequencies[] = {262, 294, 330, 349, 392, 440, 494, 523};
+const char* pianoNames[] = {"C", "D", "E", "F", "G", "A", "B", "C"};
+int pianoSelected = 0;
+int pianoOctave = 0;
+unsigned long pianoNoteEnd = 0;
+
+void pianoInit() {
+  pianoSelected = 0;
+  pianoOctave = 0;
+  pianoNoteEnd = 0;
+}
+
+void pianoUpdate() {
+  if (stickEventX != 0) {
+    pianoSelected = constrain(pianoSelected + stickEventX, 0, pianoNoteCount - 1);
+  }
+  if (stickEventY != 0) {
+    pianoOctave = constrain(pianoOctave - stickEventY, -1, 1);
+  }
+  int frequency = pianoFrequencies[pianoSelected];
+  if (pianoOctave > 0) {
+    frequency *= 2;
+  }
+  if (pianoOctave < 0) {
+    frequency /= 2;
+  }
+  if (buttonPressedEvent) {
+    startTone(frequency);
+    pianoNoteEnd = millis() + 300;
+    flashLed(120);
+  }
+  if (continuousTone && millis() >= pianoNoteEnd) {
+    stopTone();
+  }
+  bool playing = millis() < pianoNoteEnd;
+
+  char octaveText[10];
+  snprintf(octaveText, sizeof(octaveText), "OCT %d", 4 + pianoOctave);
+  display.clearBuffer();
+  drawHeader("PIANO", octaveText);
+  display.setFont(u8g2_font_ncenB14_tr);
+  drawText(8, 28, "%s%d", pianoNames[pianoSelected], 4 + pianoOctave + (pianoSelected == 7 ? 1 : 0));
+  display.setFont(u8g2_font_6x10_tf);
+  drawText(84, 26, "%d Hz", frequency);
+
+  const int keyLeft = 8;
+  const int keyWidth = 14;
+  for (int key = 0; key < pianoNoteCount; key++) {
+    display.drawFrame(keyLeft + key * keyWidth, 32, keyWidth + 1, 31);
+  }
+  for (int key = 0; key < pianoNoteCount - 1; key++) {
+    if (key != 2 && key != 6) {
+      display.drawBox(keyLeft + (key + 1) * keyWidth - 3, 32, 7, 18);
+    }
+  }
+  display.drawBox(keyLeft + pianoSelected * keyWidth + 3, 54, 9, 6);
+  if (playing) {
+    display.setDrawColor(2);
+    display.drawBox(keyLeft + pianoSelected * keyWidth + 1, 33, keyWidth - 1, 29);
+    display.setDrawColor(1);
+  }
+  display.sendBuffer();
+}
+
+int metronomeBpm = 100;
+bool metronomeRunning = false;
+unsigned long metronomeStart = 0;
+long metronomeLastBeat = -1;
+int metronomeBeatInBar = 0;
+
+void metronomeInit() {
+  metronomeRunning = false;
+  metronomeLastBeat = -1;
+  metronomeBeatInBar = 0;
+}
+
+void metronomeUpdate() {
+  if (stickEventY != 0) {
+    metronomeBpm = constrain(metronomeBpm - stickEventY, 40, 240);
+  }
+  if (stickEventX != 0) {
+    metronomeBpm = constrain(metronomeBpm + stickEventX * 10, 40, 240);
+  }
+  if (buttonPressedEvent) {
+    metronomeRunning = !metronomeRunning;
+    metronomeStart = millis();
+    metronomeLastBeat = -1;
+  }
+
+  unsigned long beatMs = 60000UL / metronomeBpm;
+  float angle = 0;
+  if (metronomeRunning) {
+    unsigned long elapsed = millis() - metronomeStart;
+    long beatIndex = elapsed / beatMs;
+    if (beatIndex != metronomeLastBeat) {
+      metronomeLastBeat = beatIndex;
+      metronomeBeatInBar = beatIndex % 4;
+      beep(metronomeBeatInBar == 0 ? 1600 : 1000, 12);
+      flashLed(60);
+    }
+    float phase = (elapsed % (2 * beatMs)) / (float)(2 * beatMs);
+    angle = 0.6 * cos(TWO_PI * phase);
+  }
+
+  display.clearBuffer();
+  drawHeader("METRONOME", metronomeRunning ? "RUN" : "STOP");
+  display.setFont(u8g2_font_logisoso20_tr);
+  drawText(4, 38, "%d", metronomeBpm);
+  display.setFont(u8g2_font_5x7_tr);
+  display.drawStr(4, 48, "BPM");
+  for (int beat = 0; beat < 4; beat++) {
+    if (metronomeRunning && beat == metronomeBeatInBar) {
+      display.drawDisc(10 + beat * 16, 57, 4);
+    } else {
+      display.drawCircle(10 + beat * 16, 57, 4);
+    }
+  }
+  const int pivotX = 104;
+  const int pivotY = 58;
+  drawTriangleOutline(88, 63, 120, 63, pivotX, 12);
+  float ratio = map(metronomeBpm, 40, 240, 90, 35) / 100.0;
+  int tipX = pivotX + sin(angle) * 40;
+  int tipY = pivotY - cos(angle) * 40;
+  int weightX = pivotX + sin(angle) * 40 * ratio;
+  int weightY = pivotY - cos(angle) * 40 * ratio;
+  display.drawLine(pivotX, pivotY, tipX, tipY);
+  display.drawLine(pivotX + 1, pivotY, tipX + 1, tipY);
+  display.drawBox(weightX - 3, weightY - 2, 7, 5);
+  display.sendBuffer();
+}
+
+const int gridColumns = 15;
+const int gridRows = 6;
 const int cellSize = 8;
-const int gridColumns = 16;
-const int gridRows = 7;
-const int gridTop = 8;
+const int gridLeft = 4;
+const int gridTop = 12;
 const int maxSnakeLength = gridColumns * gridRows;
 int snakeX[maxSnakeLength];
 int snakeY[maxSnakeLength];
@@ -363,6 +915,7 @@ int snakeMovedY = 0;
 int foodX = 0;
 int foodY = 0;
 int snakeScore = 0;
+int snakeBest = 0;
 bool snakeOver = false;
 unsigned long snakeLastMove = 0;
 
@@ -400,7 +953,7 @@ void snakeInit() {
 
 void snakeUpdate() {
   if (snakeOver) {
-    drawGameOver(snakeScore);
+    drawGameOver("SNAKE", snakeScore, snakeBest);
     if (buttonPressedEvent) {
       snakeInit();
     }
@@ -432,6 +985,9 @@ void snakeUpdate() {
 
     if (outside || snakeHits(newX, newY, checkLength)) {
       snakeOver = true;
+      if (snakeScore > snakeBest) {
+        snakeBest = snakeScore;
+      }
       playGameOverTone();
       return;
     }
@@ -455,32 +1011,47 @@ void snakeUpdate() {
     }
   }
 
+  char scoreText[16];
+  snprintf(scoreText, sizeof(scoreText), "SCORE %d", snakeScore);
   display.clearBuffer();
-  display.setFont(u8g2_font_6x10_tf);
-  drawText(0, 7, "SNAKE  Score:%d", snakeScore);
-  display.drawHLine(0, gridTop - 1, screenWidth);
-  for (int index = 0; index < snakeLength; index++) {
-    display.drawBox(snakeX[index] * cellSize + 1, gridTop + snakeY[index] * cellSize + 1, cellSize - 2, cellSize - 2);
+  drawHeader("SNAKE", scoreText);
+  display.drawFrame(gridLeft - 2, gridTop - 2, gridColumns * cellSize + 4, gridRows * cellSize + 4);
+  for (int index = 1; index < snakeLength; index++) {
+    display.drawRBox(gridLeft + snakeX[index] * cellSize + 1, gridTop + snakeY[index] * cellSize + 1, cellSize - 2, cellSize - 2, 1);
   }
-  display.drawFrame(foodX * cellSize + 1, gridTop + foodY * cellSize + 1, cellSize - 2, cellSize - 2);
+  int headX = gridLeft + snakeX[0] * cellSize;
+  int headY = gridTop + snakeY[0] * cellSize;
+  display.drawBox(headX, headY, cellSize, cellSize);
+  display.setDrawColor(0);
+  int frontX = headX + 3 + snakeMovedX * 2;
+  int frontY = headY + 3 + snakeMovedY * 2;
+  display.drawPixel(frontX + abs(snakeMovedY), frontY + abs(snakeMovedX));
+  display.drawPixel(frontX - abs(snakeMovedY), frontY - abs(snakeMovedX));
+  display.setDrawColor(1);
+  int foodCenterX = gridLeft + foodX * cellSize + 4;
+  int foodCenterY = gridTop + foodY * cellSize + 5;
+  display.drawDisc(foodCenterX, foodCenterY, 2);
+  display.drawPixel(foodCenterX, foodCenterY - 3);
   display.sendBuffer();
 }
 
+const int pongTop = 10;
 const int paddleHeight = 14;
 const int paddleWidth = 3;
-const int paddleX = 4;
+const int paddleX = 5;
 const int ballSize = 3;
 float ballX = 64;
-float ballY = 32;
+float ballY = 36;
 float ballVelocityX = 2.0;
 float ballVelocityY = 1.4;
-float paddleY = 25;
+float paddleY = 30;
 int pongScore = 0;
+int pongBest = 0;
 bool pongOver = false;
 
 void pongServe() {
   ballX = 64;
-  ballY = 32;
+  ballY = 36;
   ballVelocityX = 2.0;
   ballVelocityY = random(2) ? 1.4 : -1.4;
 }
@@ -488,13 +1059,13 @@ void pongServe() {
 void pongInit() {
   pongScore = 0;
   pongOver = false;
-  paddleY = 25;
+  paddleY = 30;
   pongServe();
 }
 
 void pongUpdate() {
   if (pongOver) {
-    drawGameOver(pongScore);
+    drawGameOver("PONG", pongScore, pongBest);
     if (buttonPressedEvent) {
       pongInit();
     }
@@ -504,21 +1075,21 @@ void pongUpdate() {
   if (abs(stickY) > joystickDeadZone) {
     paddleY += stickY / 300.0;
   }
-  paddleY = constrain(paddleY, 0.0f, (float)(screenHeight - paddleHeight));
+  paddleY = constrain(paddleY, (float)pongTop, (float)(screenHeight - paddleHeight));
 
   ballX += ballVelocityX;
   ballY += ballVelocityY;
 
-  if (ballY < 0) {
-    ballY = 0;
+  if (ballY < pongTop) {
+    ballY = pongTop;
     ballVelocityY = -ballVelocityY;
   }
   if (ballY > screenHeight - ballSize) {
     ballY = screenHeight - ballSize;
     ballVelocityY = -ballVelocityY;
   }
-  if (ballX > screenWidth - ballSize - 1) {
-    ballX = screenWidth - ballSize - 1;
+  if (ballX > screenWidth - ballSize - 3) {
+    ballX = screenWidth - ballSize - 3;
     ballVelocityX = -ballVelocityX;
   }
 
@@ -537,17 +1108,793 @@ void pongUpdate() {
       flashLed(60);
     } else if (ballX < 0) {
       pongOver = true;
+      if (pongScore > pongBest) {
+        pongBest = pongScore;
+      }
       playGameOverTone();
       return;
     }
   }
 
+  char scoreText[16];
+  snprintf(scoreText, sizeof(scoreText), "HITS %d", pongScore);
   display.clearBuffer();
-  display.setFont(u8g2_font_6x10_tf);
-  drawText(52, 9, "%d", pongScore);
-  display.drawBox(paddleX, (int)paddleY, paddleWidth, paddleHeight);
+  drawHeader("PONG", scoreText);
+  for (int y = pongTop; y < screenHeight; y += 4) {
+    display.drawVLine(63, y, 2);
+  }
+  display.drawBox(screenWidth - 2, pongTop, 2, screenHeight - pongTop);
+  display.drawRBox(paddleX, (int)paddleY, paddleWidth, paddleHeight, 1);
   display.drawBox((int)ballX, (int)ballY, ballSize, ballSize);
-  display.drawVLine(screenWidth - 1, 0, screenHeight);
+  display.sendBuffer();
+}
+
+const int brickRows = 4;
+const int brickColumns = 10;
+const int brickWidth = 12;
+const int brickPitchY = 6;
+const int brickLeft = 4;
+const int brickTop = 14;
+const int breakPaddleWidth = 20;
+const int breakPaddleY = 60;
+bool brickAlive[brickRows][brickColumns];
+float breakBallX = 0;
+float breakBallY = 0;
+float breakVelocityX = 0;
+float breakVelocityY = 0;
+float breakPaddleX = 54;
+int breakScore = 0;
+int breakBest = 0;
+int breakLives = 3;
+int breakLevel = 1;
+int bricksLeft = 0;
+bool breakLaunched = false;
+bool breakOver = false;
+
+void breakoutBuildBricks() {
+  for (int row = 0; row < brickRows; row++) {
+    for (int column = 0; column < brickColumns; column++) {
+      brickAlive[row][column] = true;
+    }
+  }
+  bricksLeft = brickRows * brickColumns;
+}
+
+void breakoutInit() {
+  breakScore = 0;
+  breakLives = 3;
+  breakLevel = 1;
+  breakLaunched = false;
+  breakOver = false;
+  breakPaddleX = 54;
+  breakoutBuildBricks();
+}
+
+void breakoutUpdate() {
+  if (breakOver) {
+    drawGameOver("BREAKOUT", breakScore, breakBest);
+    if (buttonPressedEvent) {
+      breakoutInit();
+    }
+    return;
+  }
+
+  if (abs(stickX) > joystickDeadZone) {
+    breakPaddleX += stickX / 250.0;
+  }
+  breakPaddleX = constrain(breakPaddleX, 1.0f, (float)(screenWidth - 1 - breakPaddleWidth));
+
+  float speed = 2.2 + 0.25 * (breakLevel - 1);
+  if (!breakLaunched) {
+    breakBallX = breakPaddleX + breakPaddleWidth / 2 - 1;
+    breakBallY = breakPaddleY - ballSize - 1;
+    if (buttonPressedEvent) {
+      breakLaunched = true;
+      breakVelocityX = random(2) ? 1.3 : -1.3;
+      breakVelocityY = -speed;
+      beep(1200, 15);
+    }
+  } else {
+    float previousCenterY = breakBallY + 1.5;
+    breakBallX += breakVelocityX;
+    breakBallY += breakVelocityY;
+
+    if (breakBallX < 1) {
+      breakBallX = 1;
+      breakVelocityX = -breakVelocityX;
+    }
+    if (breakBallX > screenWidth - 1 - ballSize) {
+      breakBallX = screenWidth - 1 - ballSize;
+      breakVelocityX = -breakVelocityX;
+    }
+    if (breakBallY < headerHeight + 1) {
+      breakBallY = headerHeight + 1;
+      breakVelocityY = -breakVelocityY;
+    }
+
+    bool overPaddle = breakBallX + ballSize >= breakPaddleX && breakBallX <= breakPaddleX + breakPaddleWidth;
+    if (breakVelocityY > 0 && overPaddle && breakBallY + ballSize >= breakPaddleY && breakBallY + ballSize <= breakPaddleY + 4) {
+      breakBallY = breakPaddleY - ballSize;
+      float offset = (breakBallX + 1.5 - (breakPaddleX + breakPaddleWidth / 2.0)) / (breakPaddleWidth / 2.0);
+      breakVelocityX = offset * 2.8;
+      if (fabs(breakVelocityX) < 0.4) {
+        breakVelocityX = breakVelocityX < 0 ? -0.4 : 0.4;
+      }
+      breakVelocityY = -speed;
+      beep(800, 10);
+    }
+
+    float centerBallX = breakBallX + 1.5;
+    float centerBallY = breakBallY + 1.5;
+    if (centerBallX >= brickLeft && centerBallY >= brickTop) {
+      int column = (int)(centerBallX - brickLeft) / brickWidth;
+      int row = (int)(centerBallY - brickTop) / brickPitchY;
+      if (column < brickColumns && row < brickRows && brickAlive[row][column]) {
+        brickAlive[row][column] = false;
+        bricksLeft--;
+        breakScore += 10 * (brickRows - row);
+        int previousRow = (int)(previousCenterY - brickTop) / brickPitchY;
+        if (previousCenterY < brickTop || previousRow != row) {
+          breakVelocityY = -breakVelocityY;
+        } else {
+          breakVelocityX = -breakVelocityX;
+        }
+        beep(900 + row * 120, 8);
+        flashLed(40);
+      }
+    }
+
+    if (breakBallY > screenHeight) {
+      breakLives--;
+      breakLaunched = false;
+      if (breakLives <= 0) {
+        breakOver = true;
+        if (breakScore > breakBest) {
+          breakBest = breakScore;
+        }
+        playGameOverTone();
+        return;
+      }
+      beep(300, 150);
+    }
+    if (bricksLeft == 0) {
+      breakLevel++;
+      breakLaunched = false;
+      breakoutBuildBricks();
+      beep(1000, 60);
+      beep(1400, 60);
+      beep(1800, 100);
+    }
+  }
+
+  char scoreText[16];
+  snprintf(scoreText, sizeof(scoreText), "%d  LV%d", breakScore, breakLevel);
+  display.clearBuffer();
+  drawHeader("BREAKOUT", scoreText);
+  display.setDrawColor(0);
+  for (int life = 0; life < breakLives; life++) {
+    display.drawBox(66 + life * 6, 2, 4, 5);
+  }
+  display.setDrawColor(1);
+  for (int row = 0; row < brickRows; row++) {
+    for (int column = 0; column < brickColumns; column++) {
+      if (!brickAlive[row][column]) {
+        continue;
+      }
+      int x = brickLeft + column * brickWidth;
+      int y = brickTop + row * brickPitchY;
+      if (row % 2 == 0) {
+        display.drawBox(x, y, brickWidth - 1, 5);
+      } else {
+        display.drawFrame(x, y, brickWidth - 1, 5);
+        display.drawHLine(x + 2, y + 2, brickWidth - 5);
+      }
+    }
+  }
+  display.drawRBox((int)breakPaddleX, breakPaddleY, breakPaddleWidth, 3, 1);
+  display.drawBox((int)breakBallX, (int)breakBallY, ballSize, ballSize);
+  if (!breakLaunched && (millis() / 400) % 2 == 0) {
+    display.setFont(u8g2_font_5x7_tr);
+    drawCentered(52, "PRESS TO LAUNCH");
+  }
+  display.sendBuffer();
+}
+
+const int flappyBirdX = 30;
+const int flappyPipeWidth = 14;
+const int flappyGapHeight = 24;
+const int flappyGroundY = 58;
+const int flappyPipeCount = 3;
+const int flappyPipeSpacing = 52;
+float flappyBirdY = 32;
+float flappyVelocity = 0;
+float flappyPipeX[flappyPipeCount];
+int flappyGapTop[flappyPipeCount];
+bool flappyPassed[flappyPipeCount];
+float flappyGroundOffset = 0;
+float flappyCloudX[2] = {30, 90};
+int flappyScore = 0;
+int flappyBest = 0;
+bool flappyStarted = false;
+bool flappyOver = false;
+
+int flappyRandomGap() {
+  return random(headerHeight + 5, flappyGroundY - flappyGapHeight - 5);
+}
+
+void flappyInit() {
+  flappyBirdY = 32;
+  flappyVelocity = 0;
+  flappyScore = 0;
+  flappyStarted = false;
+  flappyOver = false;
+  for (int index = 0; index < flappyPipeCount; index++) {
+    flappyPipeX[index] = 128 + index * flappyPipeSpacing;
+    flappyGapTop[index] = flappyRandomGap();
+    flappyPassed[index] = false;
+  }
+}
+
+void flappyUpdate() {
+  if (flappyOver) {
+    drawGameOver("FLAPPY", flappyScore, flappyBest);
+    if (buttonPressedEvent) {
+      flappyInit();
+    }
+    return;
+  }
+
+  bool flap = buttonPressedEvent || stickEventY < 0;
+  float speed = 1.6 + min(flappyScore * 0.04f, 1.0f);
+  if (!flappyStarted) {
+    flappyBirdY = 32 + 3 * sin(millis() / 200.0);
+    if (flap) {
+      flappyStarted = true;
+      flappyVelocity = -3.0;
+      beep(1200, 8);
+    }
+  } else {
+    if (flap) {
+      flappyVelocity = -3.0;
+      beep(1200, 8);
+    }
+    flappyVelocity += 0.32;
+    flappyBirdY += flappyVelocity;
+    flappyGroundOffset += speed;
+    if (flappyBirdY < headerHeight + 5) {
+      flappyBirdY = headerHeight + 5;
+      flappyVelocity = 0;
+    }
+
+    float farthest = 0;
+    for (int index = 0; index < flappyPipeCount; index++) {
+      if (flappyPipeX[index] > farthest) {
+        farthest = flappyPipeX[index];
+      }
+    }
+    for (int index = 0; index < flappyPipeCount; index++) {
+      flappyPipeX[index] -= speed;
+      if (flappyPipeX[index] + flappyPipeWidth < 0) {
+        flappyPipeX[index] = farthest + flappyPipeSpacing - speed;
+        flappyGapTop[index] = flappyRandomGap();
+        flappyPassed[index] = false;
+      }
+      if (!flappyPassed[index] && flappyPipeX[index] + flappyPipeWidth < flappyBirdX - 4) {
+        flappyPassed[index] = true;
+        flappyScore++;
+        beep(1800, 10);
+        flashLed(60);
+      }
+      bool overlapX = flappyBirdX + 4 > flappyPipeX[index] && flappyBirdX - 4 < flappyPipeX[index] + flappyPipeWidth;
+      bool outsideGap = flappyBirdY - 4 < flappyGapTop[index] || flappyBirdY + 4 > flappyGapTop[index] + flappyGapHeight;
+      if (overlapX && outsideGap) {
+        flappyOver = true;
+      }
+    }
+    if (flappyBirdY + 4 >= flappyGroundY) {
+      flappyOver = true;
+    }
+    if (flappyOver) {
+      if (flappyScore > flappyBest) {
+        flappyBest = flappyScore;
+      }
+      playGameOverTone();
+      return;
+    }
+  }
+
+  for (int index = 0; index < 2; index++) {
+    flappyCloudX[index] -= 0.3;
+    if (flappyCloudX[index] < -20) {
+      flappyCloudX[index] = 140;
+    }
+  }
+
+  char scoreText[16];
+  snprintf(scoreText, sizeof(scoreText), "SCORE %d", flappyScore);
+  display.clearBuffer();
+  drawHeader("FLAPPY", scoreText);
+  for (int index = 0; index < 2; index++) {
+    int cloudX = (int)flappyCloudX[index];
+    int cloudY = 18 + index * 12;
+    display.drawHLine(cloudX, cloudY + 4, 14);
+    display.drawHLine(cloudX + 3, cloudY + 2, 8);
+    display.drawHLine(cloudX + 5, cloudY, 4);
+  }
+  for (int index = 0; index < flappyPipeCount; index++) {
+    int x = (int)flappyPipeX[index];
+    int gapTop = flappyGapTop[index];
+    int gapBottom = gapTop + flappyGapHeight;
+    display.drawFrame(x + 1, headerHeight, flappyPipeWidth - 2, gapTop - headerHeight - 4);
+    display.drawBox(x, gapTop - 5, flappyPipeWidth, 5);
+    display.drawFrame(x + 1, gapBottom + 5, flappyPipeWidth - 2, flappyGroundY - gapBottom - 5);
+    display.drawBox(x, gapBottom, flappyPipeWidth, 5);
+    display.drawVLine(x + 4, headerHeight + 1, max(0, gapTop - headerHeight - 6));
+    display.drawVLine(x + 4, gapBottom + 6, max(0, flappyGroundY - gapBottom - 7));
+  }
+  display.drawHLine(0, flappyGroundY, screenWidth);
+  for (int x = -((int)flappyGroundOffset % 6); x < screenWidth; x += 6) {
+    display.drawLine(x, flappyGroundY + 1, x + 3, flappyGroundY + 5);
+  }
+  int birdY = (int)flappyBirdY;
+  display.drawDisc(flappyBirdX, birdY, 4);
+  display.drawTriangle(flappyBirdX + 4, birdY - 1, flappyBirdX + 8, birdY + 1, flappyBirdX + 4, birdY + 2);
+  display.setDrawColor(0);
+  display.drawPixel(flappyBirdX + 2, birdY - 1);
+  display.drawLine(flappyBirdX - 3, birdY + 1, flappyBirdX, birdY + ((millis() / 120) % 2 == 0 ? -1 : 2));
+  display.setDrawColor(1);
+  if (!flappyStarted) {
+    display.setFont(u8g2_font_5x7_tr);
+    drawCentered(50, "PRESS TO FLAP");
+  }
+  display.sendBuffer();
+}
+
+const char* dinoSprite[] = {
+  "........########",
+  "........##.#####",
+  "........########",
+  "........########",
+  "........####....",
+  "#.......#####...",
+  "#......######...",
+  "##....#######.#.",
+  "###..##########.",
+  ".##############.",
+  "..############..",
+  "...##########..."
+};
+const int dinoSpriteRows = 12;
+const int dinoGroundY = 56;
+const int dinoX = 14;
+const int dinoObstacleCount = 3;
+const int obstacleWidths[] = {7, 9, 17, 14};
+const int obstacleHeights[] = {14, 20, 14, 8};
+const int obstacleLifts[] = {0, 0, 0, 10};
+float dinoHeight = 0;
+float dinoVelocity = 0;
+bool dinoDucking = false;
+float dinoDistance = 0;
+float dinoNextSpawn = 0;
+float dinoGroundOffset = 0;
+float dinoCloudX = 100;
+int dinoBest = 0;
+bool dinoOver = false;
+float obstacleX[dinoObstacleCount];
+int obstacleType[dinoObstacleCount];
+bool obstacleActive[dinoObstacleCount];
+
+void dinoInit() {
+  dinoHeight = 0;
+  dinoVelocity = 0;
+  dinoDucking = false;
+  dinoDistance = 0;
+  dinoNextSpawn = 80;
+  dinoOver = false;
+  for (int index = 0; index < dinoObstacleCount; index++) {
+    obstacleActive[index] = false;
+  }
+}
+
+void drawCactus(int x, int width, int height) {
+  int base = dinoGroundY;
+  display.drawBox(x + width / 2 - 1, base - height, 3, height);
+  display.drawBox(x, base - height + 6, width / 2, 2);
+  display.drawBox(x, base - height + 3, 2, 5);
+  display.drawBox(x + width / 2, base - height + 9, width / 2, 2);
+  display.drawBox(x + width - 2, base - height + 6, 2, 5);
+}
+
+void dinoUpdate() {
+  if (dinoOver) {
+    drawGameOver("DINO RUN", (int)(dinoDistance / 10), dinoBest);
+    if (buttonPressedEvent) {
+      dinoInit();
+    }
+    return;
+  }
+
+  bool onGround = dinoHeight <= 0 && dinoVelocity <= 0;
+  bool jumpRequest = buttonPressedEvent || stickEventY < 0;
+  if (jumpRequest && onGround) {
+    dinoVelocity = 6.0;
+    beep(900, 8);
+  }
+  dinoDucking = stickDown() && onGround;
+  if (dinoHeight > 0 || dinoVelocity > 0) {
+    dinoVelocity -= stickDown() ? 1.2 : 0.6;
+    dinoHeight += dinoVelocity;
+    if (dinoHeight <= 0) {
+      dinoHeight = 0;
+      dinoVelocity = 0;
+    }
+  }
+
+  float speed = 3.0 + min(dinoDistance / 1500.0f, 3.0f);
+  dinoDistance += speed;
+  dinoGroundOffset += speed;
+  dinoCloudX -= 0.4;
+  if (dinoCloudX < -20) {
+    dinoCloudX = 140;
+  }
+
+  if (dinoDistance >= dinoNextSpawn) {
+    for (int index = 0; index < dinoObstacleCount; index++) {
+      if (!obstacleActive[index]) {
+        obstacleActive[index] = true;
+        obstacleX[index] = 128;
+        obstacleType[index] = (dinoDistance > 400 && random(100) < 25) ? 3 : random(3);
+        break;
+      }
+    }
+    dinoNextSpawn = dinoDistance + random(110, 200) + speed * 8;
+  }
+
+  int dinoWidth = dinoDucking ? 16 : 14;
+  int dinoBoxHeight = dinoDucking ? 8 : 14;
+  float dinoBottom = dinoGroundY - dinoHeight;
+  float dinoTop = dinoBottom - dinoBoxHeight + 2;
+  float dinoLeft = dinoX + 2;
+  float dinoRight = dinoX + dinoWidth - 2;
+
+  for (int index = 0; index < dinoObstacleCount; index++) {
+    if (!obstacleActive[index]) {
+      continue;
+    }
+    obstacleX[index] -= speed;
+    if (obstacleX[index] < -20) {
+      obstacleActive[index] = false;
+      continue;
+    }
+    int type = obstacleType[index];
+    float obstacleLeft = obstacleX[index] + 1;
+    float obstacleRight = obstacleX[index] + obstacleWidths[type] - 1;
+    float obstacleBottom = dinoGroundY - obstacleLifts[type];
+    float obstacleTop = obstacleBottom - obstacleHeights[type] + 1;
+    if (dinoLeft < obstacleRight && dinoRight > obstacleLeft && dinoTop < obstacleBottom && dinoBottom > obstacleTop) {
+      dinoOver = true;
+    }
+  }
+  if (dinoOver) {
+    int finalScore = (int)(dinoDistance / 10);
+    if (finalScore > dinoBest) {
+      dinoBest = finalScore;
+    }
+    playGameOverTone();
+    return;
+  }
+
+  char scoreText[20];
+  snprintf(scoreText, sizeof(scoreText), "HI %d  %d", dinoBest, (int)(dinoDistance / 10));
+  display.clearBuffer();
+  drawHeader("DINO RUN", scoreText);
+  int cloudX = (int)dinoCloudX;
+  display.drawHLine(cloudX, 24, 14);
+  display.drawHLine(cloudX + 3, 22, 8);
+  display.drawHLine(cloudX + 5, 20, 4);
+  display.drawHLine(0, dinoGroundY, screenWidth);
+  for (int x = -((int)dinoGroundOffset % 23); x < screenWidth; x += 23) {
+    display.drawHLine(x + 5, dinoGroundY + 3, 6);
+    display.drawPixel(x + 15, dinoGroundY + 5);
+  }
+  for (int index = 0; index < dinoObstacleCount; index++) {
+    if (!obstacleActive[index]) {
+      continue;
+    }
+    int x = (int)obstacleX[index];
+    int type = obstacleType[index];
+    if (type == 0) {
+      drawCactus(x, 7, 14);
+    } else if (type == 1) {
+      drawCactus(x, 9, 20);
+    } else if (type == 2) {
+      drawCactus(x, 7, 14);
+      drawCactus(x + 10, 7, 12);
+    } else {
+      int birdY = dinoGroundY - obstacleLifts[3] - obstacleHeights[3];
+      display.drawBox(x + 2, birdY + 3, 10, 3);
+      display.drawBox(x, birdY + 2, 3, 2);
+      if ((millis() / 150) % 2 == 0) {
+        display.drawLine(x + 5, birdY + 3, x + 8, birdY - 1);
+      } else {
+        display.drawLine(x + 5, birdY + 5, x + 8, birdY + 8);
+      }
+    }
+  }
+
+  int dinoTopLeftY = (int)(dinoGroundY - dinoHeight) - 14;
+  if (dinoDucking) {
+    int baseY = dinoGroundY - 8;
+    display.drawBox(dinoX, baseY, 16, 6);
+    display.drawBox(dinoX + 12, baseY - 2, 7, 6);
+    display.setDrawColor(0);
+    display.drawPixel(dinoX + 16, baseY - 1);
+    display.setDrawColor(1);
+    display.drawBox(dinoX + 3, baseY + 6, 2, 2);
+    display.drawBox(dinoX + 9, baseY + 6, 2, 2);
+  } else {
+    for (int row = 0; row < dinoSpriteRows; row++) {
+      const char* line = dinoSprite[row];
+      for (int column = 0; line[column] != '\0'; column++) {
+        if (line[column] == '#') {
+          display.drawPixel(dinoX + column, dinoTopLeftY + row);
+        }
+      }
+    }
+    bool stepOne = (int)(dinoDistance / 12) % 2 == 0;
+    int legOne = (dinoHeight > 0 || stepOne) ? 2 : 1;
+    int legTwo = (dinoHeight > 0 || !stepOne) ? 2 : 1;
+    display.drawBox(dinoX + 5, dinoTopLeftY + 12, 2, legOne);
+    display.drawBox(dinoX + 10, dinoTopLeftY + 12, 2, legTwo);
+  }
+  display.sendBuffer();
+}
+
+const int maxBullets = 6;
+const int maxEnemies = 7;
+const int maxExplosions = 6;
+const int starCount = 20;
+float shipX = 12;
+float shipY = 36;
+int shooterLives = 3;
+int shooterScore = 0;
+int shooterBest = 0;
+bool shooterOver = false;
+unsigned long shooterInvulnerableUntil = 0;
+unsigned long shooterNextSpawn = 0;
+float bulletX[maxBullets];
+float bulletY[maxBullets];
+bool bulletActive[maxBullets];
+float enemyX[maxEnemies];
+float enemyY[maxEnemies];
+float enemyBaseY[maxEnemies];
+float enemyPhase[maxEnemies];
+int enemyType[maxEnemies];
+bool enemyActive[maxEnemies];
+float explosionX[maxExplosions];
+float explosionY[maxExplosions];
+int explosionFrame[maxExplosions];
+float starX[starCount];
+int starY[starCount];
+float starSpeed[starCount];
+
+void shooterExplode(float x, float y) {
+  for (int index = 0; index < maxExplosions; index++) {
+    if (explosionFrame[index] < 0) {
+      explosionX[index] = x;
+      explosionY[index] = y;
+      explosionFrame[index] = 0;
+      return;
+    }
+  }
+}
+
+void shooterInit() {
+  shipX = 12;
+  shipY = 36;
+  shooterLives = 3;
+  shooterScore = 0;
+  shooterOver = false;
+  shooterInvulnerableUntil = 0;
+  shooterNextSpawn = millis() + 800;
+  for (int index = 0; index < maxBullets; index++) {
+    bulletActive[index] = false;
+  }
+  for (int index = 0; index < maxEnemies; index++) {
+    enemyActive[index] = false;
+  }
+  for (int index = 0; index < maxExplosions; index++) {
+    explosionFrame[index] = -1;
+  }
+  for (int index = 0; index < starCount; index++) {
+    starX[index] = random(screenWidth);
+    starY[index] = random(headerHeight + 1, screenHeight);
+    starSpeed[index] = 0.5 + random(10) / 6.0;
+  }
+}
+
+void shooterUpdate() {
+  if (shooterOver) {
+    drawGameOver("STAR FIGHT", shooterScore, shooterBest);
+    if (buttonPressedEvent) {
+      shooterInit();
+    }
+    return;
+  }
+
+  if (abs(stickX) > joystickDeadZone) {
+    shipX += stickX / 500.0;
+  }
+  if (abs(stickY) > joystickDeadZone) {
+    shipY += stickY / 500.0;
+  }
+  shipX = constrain(shipX, 4.0f, 80.0f);
+  shipY = constrain(shipY, (float)(headerHeight + 5), 60.0f);
+
+  if (buttonPressedEvent) {
+    for (int index = 0; index < maxBullets; index++) {
+      if (!bulletActive[index]) {
+        bulletActive[index] = true;
+        bulletX[index] = shipX + 9;
+        bulletY[index] = shipY;
+        beep(1800, 6);
+        break;
+      }
+    }
+  }
+
+  for (int index = 0; index < maxBullets; index++) {
+    if (bulletActive[index]) {
+      bulletX[index] += 5;
+      if (bulletX[index] > screenWidth) {
+        bulletActive[index] = false;
+      }
+    }
+  }
+
+  if (millis() >= shooterNextSpawn) {
+    for (int index = 0; index < maxEnemies; index++) {
+      if (!enemyActive[index]) {
+        enemyActive[index] = true;
+        enemyX[index] = 130;
+        enemyBaseY[index] = random(headerHeight + 8, 58);
+        enemyY[index] = enemyBaseY[index];
+        enemyPhase[index] = 0;
+        enemyType[index] = random(3);
+        break;
+      }
+    }
+    shooterNextSpawn = millis() + max(450, 1300 - shooterScore * 6);
+  }
+
+  for (int index = 0; index < maxEnemies; index++) {
+    if (!enemyActive[index]) {
+      continue;
+    }
+    enemyX[index] -= 0.9 + shooterScore / 500.0;
+    if (enemyType[index] == 1) {
+      enemyPhase[index] += 0.12;
+      enemyY[index] = enemyBaseY[index] + 9 * sin(enemyPhase[index]);
+    } else if (enemyType[index] == 2 && enemyX[index] > shipX + 14) {
+      enemyY[index] += (shipY > enemyY[index]) ? 0.5 : -0.5;
+    }
+    if (enemyX[index] < -10) {
+      enemyActive[index] = false;
+      continue;
+    }
+    for (int bullet = 0; bullet < maxBullets; bullet++) {
+      if (!bulletActive[bullet]) {
+        continue;
+      }
+      bool hit = bulletX[bullet] + 4 > enemyX[index] && bulletX[bullet] < enemyX[index] + 9 &&
+                 bulletY[bullet] > enemyY[index] - 5 && bulletY[bullet] < enemyY[index] + 5;
+      if (hit) {
+        bulletActive[bullet] = false;
+        enemyActive[index] = false;
+        shooterScore += 10;
+        shooterExplode(enemyX[index] + 4, enemyY[index]);
+        beep(500, 12);
+        flashLed(50);
+        break;
+      }
+    }
+    if (!enemyActive[index]) {
+      continue;
+    }
+    bool crash = shipX + 9 > enemyX[index] && shipX - 3 < enemyX[index] + 9 &&
+                 shipY + 4 > enemyY[index] - 4 && shipY - 4 < enemyY[index] + 4;
+    if (crash && millis() >= shooterInvulnerableUntil) {
+      enemyActive[index] = false;
+      shooterExplode(shipX, shipY);
+      shooterLives--;
+      shooterInvulnerableUntil = millis() + 1500;
+      flashLed(200);
+      if (shooterLives <= 0) {
+        shooterOver = true;
+        if (shooterScore > shooterBest) {
+          shooterBest = shooterScore;
+        }
+        playGameOverTone();
+        return;
+      }
+      beep(250, 100);
+    }
+  }
+
+  for (int index = 0; index < maxExplosions; index++) {
+    if (explosionFrame[index] >= 0) {
+      explosionFrame[index]++;
+      if (explosionFrame[index] > 6) {
+        explosionFrame[index] = -1;
+      }
+    }
+  }
+  for (int index = 0; index < starCount; index++) {
+    starX[index] -= starSpeed[index];
+    if (starX[index] < 0) {
+      starX[index] = screenWidth - 1;
+      starY[index] = random(headerHeight + 1, screenHeight);
+    }
+  }
+
+  char scoreText[16];
+  snprintf(scoreText, sizeof(scoreText), "SC %d", shooterScore);
+  display.clearBuffer();
+  drawHeader("STAR FIGHT", scoreText);
+  display.setDrawColor(0);
+  for (int life = 0; life < shooterLives; life++) {
+    display.drawBox(70 + life * 6, 2, 4, 5);
+  }
+  display.setDrawColor(1);
+  for (int index = 0; index < starCount; index++) {
+    display.drawPixel((int)starX[index], starY[index]);
+  }
+  for (int index = 0; index < maxBullets; index++) {
+    if (bulletActive[index]) {
+      display.drawHLine((int)bulletX[index], (int)bulletY[index], 4);
+    }
+  }
+  for (int index = 0; index < maxEnemies; index++) {
+    if (!enemyActive[index]) {
+      continue;
+    }
+    int x = (int)enemyX[index];
+    int y = (int)enemyY[index];
+    if (enemyType[index] == 0) {
+      display.drawRFrame(x, y - 3, 9, 7, 2);
+      display.drawPixel(x + 3, y);
+      display.drawPixel(x + 6, y);
+    } else if (enemyType[index] == 1) {
+      drawTriangleOutline(x + 9, y - 4, x + 9, y + 4, x, y);
+      display.drawPixel(x + 6, y);
+    } else {
+      display.drawDisc(x + 4, y, 4);
+      display.setDrawColor(0);
+      display.drawPixel(x + 3, y);
+      display.setDrawColor(1);
+      display.drawVLine(x + 4, y - 6, 2);
+      display.drawVLine(x + 4, y + 5, 2);
+    }
+  }
+  bool visible = millis() >= shooterInvulnerableUntil || (millis() / 80) % 2 == 0;
+  if (visible) {
+    int x = (int)shipX;
+    int y = (int)shipY;
+    display.drawTriangle(x, y - 4, x, y + 4, x + 9, y);
+    display.drawBox(x - 3, y - 1, 3, 3);
+    if ((millis() / 60) % 2 == 0) {
+      display.drawHLine(x - 6, y, 3);
+    }
+  }
+  for (int index = 0; index < maxExplosions; index++) {
+    if (explosionFrame[index] >= 0) {
+      int radius = explosionFrame[index] * 2;
+      display.drawCircle((int)explosionX[index], (int)explosionY[index], radius);
+      if (explosionFrame[index] > 1) {
+        display.drawCircle((int)explosionX[index], (int)explosionY[index], radius - 3);
+      }
+    }
+  }
   display.sendBuffer();
 }
 
@@ -593,33 +1940,42 @@ void reactionUpdate() {
     }
   }
 
-  display.clearBuffer();
-  display.setFont(u8g2_font_6x10_tf);
-  display.drawStr(0, 9, "REACTION");
+  char bestText[20] = "";
   if (reactionBestMs > 0) {
-    drawText(70, 9, "Best %lums", reactionBestMs);
+    snprintf(bestText, sizeof(bestText), "BEST %lums", reactionBestMs);
   }
+  display.clearBuffer();
+  drawHeader("REACTION", bestText);
+  display.setFont(u8g2_font_6x10_tf);
   if (reactionPhase == reactionIdle) {
-    drawCentered(34, "Press to start");
-    drawCentered(52, "Press when LED lights");
+    drawCentered(34, "PRESS TO START");
+    display.setFont(u8g2_font_5x7_tr);
+    drawCentered(50, "HIT WHEN THE LED LIGHTS");
   } else if (reactionPhase == reactionWaiting) {
-    display.setFont(u8g2_font_ncenB14_tr);
-    drawCentered(42, "WAIT...");
+    display.drawCircle(64, 38, 10 + (millis() / 120) % 6);
+    display.drawCircle(64, 38, 6);
+    display.setFont(u8g2_font_5x7_tr);
+    drawCentered(61, "WAIT FOR IT...");
   } else if (reactionPhase == reactionGo) {
+    display.drawDisc(64, 38, 18);
+    display.setDrawColor(0);
     display.setFont(u8g2_font_ncenB14_tr);
-    drawCentered(42, "GO!");
+    drawCentered(44, "GO!");
+    display.setDrawColor(1);
   } else if (reactionPhase == reactionResult) {
-    display.setFont(u8g2_font_ncenB14_tr);
     char buffer[16];
     snprintf(buffer, sizeof(buffer), "%lu ms", reactionLastMs);
-    drawCentered(40, buffer);
-    display.setFont(u8g2_font_6x10_tf);
-    drawCentered(58, "Press to retry");
+    display.drawRFrame(14, 16, 100, 30, 5);
+    display.setFont(u8g2_font_ncenB14_tr);
+    drawCentered(39, buffer);
+    display.setFont(u8g2_font_5x7_tr);
+    drawCentered(58, "PRESS TO RETRY");
   } else {
+    display.drawRFrame(14, 16, 100, 30, 5);
     display.setFont(u8g2_font_ncenB10_tr);
     drawCentered(36, "TOO EARLY!");
-    display.setFont(u8g2_font_6x10_tf);
-    drawCentered(56, "Press to retry");
+    display.setFont(u8g2_font_5x7_tr);
+    drawCentered(58, "PRESS TO RETRY");
   }
   display.sendBuffer();
 }
@@ -631,6 +1987,8 @@ bool penDown = false;
 uint16_t sketchBaseline = 0;
 unsigned long lastSketchSense = 0;
 unsigned long lastSketchClear = 0;
+unsigned long sketchToastUntil = 0;
+const char* sketchToastText = "";
 
 void sketchClear() {
   memset(canvas, 0, sizeof(canvas));
@@ -645,6 +2003,8 @@ void sketchInit() {
   sketchBaseline = rawClear;
   lastSketchSense = millis();
   lastSketchClear = millis();
+  sketchToastText = "COVER SENSOR TO CLEAR";
+  sketchToastUntil = millis() + 2000;
 }
 
 void sketchPlot(int x, int y) {
@@ -658,6 +2018,8 @@ void sketchUpdate() {
     penDown = !penDown;
     digitalWrite(ledPin, penDown ? HIGH : LOW);
     beep(penDown ? 1400 : 800, 25);
+    sketchToastText = penDown ? "PEN DOWN" : "PEN UP";
+    sketchToastUntil = millis() + 800;
   }
 
   float previousX = cursorX;
@@ -688,6 +2050,8 @@ void sketchUpdate() {
       sketchClear();
       lastSketchClear = millis();
       beep(400, 100);
+      sketchToastText = "CLEARED";
+      sketchToastUntil = millis() + 800;
     }
   }
 
@@ -706,19 +2070,257 @@ void sketchUpdate() {
     display.drawFrame((int)cursorX - 2, (int)cursorY - 2, 5, 5);
   }
   display.setDrawColor(1);
+  if (millis() < sketchToastUntil) {
+    display.setFont(u8g2_font_5x7_tr);
+    int width = display.getStrWidth(sketchToastText) + 6;
+    display.drawBox(0, 56, width, 8);
+    display.setDrawColor(0);
+    display.drawStr(3, 63, sketchToastText);
+    display.setDrawColor(1);
+  }
+  display.sendBuffer();
+}
+
+int settingsRow = 0;
+
+void settingsInit() {
+  settingsRow = 0;
+}
+
+void settingsUpdate() {
+  if (stickEventY != 0) {
+    settingsRow = (settingsRow + stickEventY + 3) % 3;
+    beep(1200, 8);
+  }
+  if (settingsRow == 0 && (stickEventX != 0 || buttonPressedEvent)) {
+    soundEnabled = !soundEnabled;
+    beep(1200, 30);
+  } else if (settingsRow == 1 && stickEventX != 0) {
+    contrastLevel = constrain(contrastLevel + stickEventX * 32, 31, 255);
+    display.setContrast(contrastLevel);
+  } else if (settingsRow == 2 && buttonPressedEvent) {
+    calibrateStick();
+    beep(1500, 40);
+  }
+
+  display.clearBuffer();
+  drawHeader("SETTINGS", "INPLACE V2");
+  display.setFont(u8g2_font_6x10_tf);
+  display.drawStr(8, 22, "SOUND");
+  display.drawStr(92, 22, soundEnabled ? "ON" : "OFF");
+  display.drawStr(8, 37, "CONTRAST");
+  int segments = (contrastLevel + 1) / 32;
+  for (int segment = 0; segment < 8; segment++) {
+    if (segment < segments) {
+      display.drawBox(72 + segment * 6, 30, 5, 8);
+    } else {
+      display.drawFrame(72 + segment * 6, 30, 5, 8);
+    }
+  }
+  display.drawStr(8, 52, "CALIBRATE");
+  display.drawStr(92, 52, "PRESS");
+  display.setDrawColor(2);
+  display.drawRBox(2, 11 + settingsRow * 15, 123, 14, 3);
+  display.setDrawColor(1);
+  display.setFont(u8g2_font_4x6_tr);
+  drawCentered(63, "KEEP STICK CENTERED TO CALIBRATE");
   display.sendBuffer();
 }
 
 typedef void (*AppFunction)();
-const char* menuItems[] = {"Color Scanner", "Color Match", "Theremin", "Snake", "Pong", "Reaction", "Sketch"};
-const int menuCount = 7;
-AppFunction appInits[] = {scannerInit, matchInit, thereminInit, snakeInit, pongInit, reactionInit, sketchInit};
-AppFunction appUpdates[] = {scannerUpdate, matchUpdate, thereminUpdate, snakeUpdate, pongUpdate, reactionUpdate, sketchUpdate};
+
+struct MenuItem {
+  const char* name;
+  const char* category;
+  int iconId;
+  AppFunction init;
+  AppFunction update;
+};
+
+MenuItem menuItems[] = {
+  {"Torch", "TOOLS", 0, torchInit, torchUpdate},
+  {"Stopwatch", "TOOLS", 1, stopwatchInit, stopwatchUpdate},
+  {"Dice Roller", "TOOLS", 2, diceInit, diceUpdate},
+  {"Sketch Pad", "TOOLS", 3, sketchInit, sketchUpdate},
+  {"Color Scan", "SENSORS", 4, scannerInit, scannerUpdate},
+  {"Color Match", "SENSORS", 5, matchInit, matchUpdate},
+  {"Theremin", "SENSORS", 6, thereminInit, thereminUpdate},
+  {"Piano", "SOUND", 7, pianoInit, pianoUpdate},
+  {"Metronome", "SOUND", 8, metronomeInit, metronomeUpdate},
+  {"Snake", "GAMES", 9, snakeInit, snakeUpdate},
+  {"Pong", "GAMES", 10, pongInit, pongUpdate},
+  {"Breakout", "GAMES", 11, breakoutInit, breakoutUpdate},
+  {"Flappy", "GAMES", 12, flappyInit, flappyUpdate},
+  {"Dino Run", "GAMES", 13, dinoInit, dinoUpdate},
+  {"Star Fight", "GAMES", 14, shooterInit, shooterUpdate},
+  {"Reaction", "GAMES", 15, reactionInit, reactionUpdate},
+  {"Settings", "SYSTEM", 16, settingsInit, settingsUpdate}
+};
+const int menuCount = sizeof(menuItems) / sizeof(menuItems[0]);
+
+const int listTop = 12;
+const int itemHeight = 16;
+const int visibleItems = 3;
 int menuSelected = 0;
-unsigned long lastMenuMove = 0;
+float menuScroll = 0;
+float highlightY = listTop;
+
+void drawIcon(int iconId, int x, int y) {
+  switch (iconId) {
+    case 0:
+      display.drawCircle(x + 6, y + 5, 4);
+      display.drawBox(x + 4, y + 9, 5, 2);
+      display.drawPixel(x + 6, y);
+      display.drawPixel(x + 1, y + 1);
+      display.drawPixel(x + 11, y + 1);
+      break;
+    case 1:
+      display.drawCircle(x + 6, y + 7, 5);
+      display.drawLine(x + 6, y + 7, x + 6, y + 4);
+      display.drawBox(x + 5, y, 3, 2);
+      break;
+    case 2:
+      display.drawRFrame(x + 1, y + 1, 10, 10, 2);
+      display.drawPixel(x + 4, y + 4);
+      display.drawPixel(x + 7, y + 4);
+      display.drawPixel(x + 4, y + 7);
+      display.drawPixel(x + 7, y + 7);
+      break;
+    case 3:
+      display.drawLine(x + 2, y + 10, x + 9, y + 3);
+      display.drawLine(x + 3, y + 10, x + 10, y + 3);
+      display.drawLine(x + 1, y + 11, x + 2, y + 10);
+      break;
+    case 4:
+      drawTriangleOutline(x + 1, y + 10, x + 6, y + 1, x + 11, y + 10);
+      display.drawPixel(x + 6, y + 6);
+      break;
+    case 5:
+      display.drawCircle(x + 6, y + 6, 5);
+      display.drawCircle(x + 6, y + 6, 2);
+      break;
+    case 6:
+      for (int step = 0; step < 12; step++) {
+        display.drawPixel(x + step, y + 6 + (int)(4 * sin(step * 0.9)));
+      }
+      break;
+    case 7:
+      display.drawFrame(x, y + 1, 12, 10);
+      display.drawVLine(x + 4, y + 6, 5);
+      display.drawVLine(x + 8, y + 6, 5);
+      display.drawBox(x + 3, y + 1, 3, 5);
+      display.drawBox(x + 7, y + 1, 3, 5);
+      break;
+    case 8:
+      drawTriangleOutline(x + 2, y + 11, x + 10, y + 11, x + 6, y);
+      display.drawLine(x + 6, y + 9, x + 9, y + 3);
+      break;
+    case 9:
+      display.drawBox(x + 2, y + 1, 8, 2);
+      display.drawBox(x + 2, y + 3, 2, 3);
+      display.drawBox(x + 2, y + 5, 8, 2);
+      display.drawBox(x + 8, y + 7, 2, 3);
+      display.drawBox(x + 2, y + 9, 8, 2);
+      break;
+    case 10:
+      display.drawBox(x + 1, y + 3, 2, 6);
+      display.drawBox(x + 8, y + 5, 3, 3);
+      display.drawPixel(x + 5, y + 6);
+      break;
+    case 11:
+      display.drawBox(x, y + 1, 5, 3);
+      display.drawBox(x + 6, y + 1, 5, 3);
+      display.drawBox(x + 3, y + 5, 5, 3);
+      display.drawBox(x + 2, y + 10, 8, 2);
+      break;
+    case 12:
+      display.drawCircle(x + 5, y + 6, 4);
+      display.drawPixel(x + 6, y + 5);
+      display.drawBox(x + 9, y + 6, 3, 2);
+      break;
+    case 13:
+      display.drawBox(x + 6, y + 1, 5, 4);
+      display.drawBox(x + 4, y + 5, 6, 4);
+      display.drawBox(x + 1, y + 7, 3, 2);
+      display.drawBox(x + 4, y + 9, 2, 3);
+      display.drawBox(x + 8, y + 9, 2, 3);
+      break;
+    case 14:
+      display.drawTriangle(x + 1, y + 2, x + 1, y + 10, x + 11, y + 6);
+      break;
+    case 15:
+      display.drawLine(x + 7, y, x + 3, y + 6);
+      display.drawLine(x + 3, y + 6, x + 8, y + 6);
+      display.drawLine(x + 8, y + 6, x + 4, y + 11);
+      break;
+    default:
+      display.drawCircle(x + 6, y + 6, 3);
+      display.drawBox(x + 5, y, 2, 2);
+      display.drawBox(x + 5, y + 10, 2, 2);
+      display.drawBox(x, y + 5, 2, 2);
+      display.drawBox(x + 10, y + 5, 2, 2);
+      break;
+  }
+}
+
+void drawMenu() {
+  float targetScroll = constrain(menuSelected - 1, 0, menuCount - visibleItems);
+  menuScroll += (targetScroll - menuScroll) * 0.4;
+  float targetHighlight = listTop + (menuSelected - targetScroll) * itemHeight;
+  highlightY += (targetHighlight - highlightY) * 0.5;
+
+  char counter[12];
+  snprintf(counter, sizeof(counter), "%02d/%02d", menuSelected + 1, menuCount);
+  display.clearBuffer();
+  display.setDrawColor(1);
+  display.drawBox(0, 0, screenWidth, 11);
+  display.setDrawColor(0);
+  display.setFont(u8g2_font_5x7_tr);
+  display.drawStr(4, 8, menuItems[menuSelected].category);
+  display.drawStr(screenWidth - display.getStrWidth(counter) - 4, 8, counter);
+  display.setDrawColor(1);
+  display.drawVLine(0, 11, 53);
+  display.drawVLine(screenWidth - 1, 11, 53);
+  display.drawHLine(0, screenHeight - 1, screenWidth);
+
+  display.setClipWindow(1, listTop, 122, listTop + visibleItems * itemHeight);
+  display.setFont(u8g2_font_helvB10_tr);
+  for (int index = 0; index < menuCount; index++) {
+    int y = listTop + (int)((index - menuScroll) * itemHeight);
+    if (y < listTop - itemHeight || y > listTop + visibleItems * itemHeight) {
+      continue;
+    }
+    drawIcon(menuItems[index].iconId, 6, y + 2);
+    display.drawStr(24, y + 13, menuItems[index].name);
+  }
+  display.setDrawColor(2);
+  display.drawRBox(2, (int)highlightY, 119, itemHeight, 3);
+  display.setDrawColor(1);
+  u8g2_SetMaxClipWindow(display.getU8g2());
+
+  for (int y = 13; y < 59; y += 3) {
+    display.drawPixel(125, y);
+  }
+  int thumbHeight = max(6, 46 * visibleItems / menuCount);
+  int thumbY = 13 + (int)((46 - thumbHeight) * menuScroll / (menuCount - visibleItems));
+  display.drawBox(124, thumbY, 3, thumbHeight);
+  display.sendBuffer();
+}
+
+void playTransition() {
+  display.setDrawColor(0);
+  for (int step = 1; step <= 8; step++) {
+    for (int bar = 0; bar < 8; bar++) {
+      display.drawBox(0, bar * 8, screenWidth, step);
+    }
+    display.sendBuffer();
+  }
+  display.setDrawColor(1);
+}
 
 void leaveApp() {
   stopTone();
+  setTorch(0);
   ledOffTime = 0;
   digitalWrite(ledPin, LOW);
   currentApp = -1;
@@ -726,73 +2328,39 @@ void leaveApp() {
 }
 
 void runMenu() {
-  if (millis() - lastMenuMove >= (unsigned long)menuRepeatMs) {
-    if (stickDown()) {
-      menuSelected = (menuSelected + 1) % menuCount;
-      lastMenuMove = millis();
-      beep(1200, 10);
-    } else if (stickUp()) {
-      menuSelected = (menuSelected + menuCount - 1) % menuCount;
-      lastMenuMove = millis();
-      beep(1200, 10);
-    }
+  if (stickEventY != 0) {
+    menuSelected = (menuSelected + stickEventY + menuCount) % menuCount;
+    beep(1200, 10);
   }
-
   if (buttonPressedEvent) {
+    beep(1800, 30);
+    playTransition();
     currentApp = menuSelected;
-    appInits[currentApp]();
-    beep(1800, 40);
+    menuItems[currentApp].init();
     return;
   }
-
-  int top = constrain(menuSelected - 1, 0, menuCount - 4);
-  display.clearBuffer();
-  display.setFont(u8g2_font_6x10_tf);
-  display.drawBox(0, 0, screenWidth, 11);
-  display.setDrawColor(0);
-  display.drawStr(2, 9, "MENU");
-  display.drawStr(72, 9, "hold=back");
-  display.setDrawColor(1);
-  for (int row = 0; row < 4; row++) {
-    int item = top + row;
-    int rowY = 12 + row * 13;
-    if (item == menuSelected) {
-      display.drawBox(0, rowY, screenWidth, 13);
-      display.setDrawColor(0);
-    }
-    display.drawStr(6, rowY + 10, menuItems[item]);
-    display.setDrawColor(1);
-  }
-  display.sendBuffer();
+  drawMenu();
 }
 
 void setup() {
   Serial.begin(115200);
   pinMode(buttonPin, INPUT_PULLUP);
   pinMode(ledPin, OUTPUT);
+  pinMode(torchPin, OUTPUT);
   pinMode(speakerPin, OUTPUT);
   digitalWrite(ledPin, LOW);
   digitalWrite(speakerPin, LOW);
+  setTorch(0);
   analogReadResolution(12);
 
   Wire.begin();
   display.begin();
   display.setBusClock(400000);
+  display.setContrast(contrastLevel);
   colorSensorFound = colorSensor.begin();
   Serial.println(colorSensorFound ? "TCS34725: OK" : "TCS34725: not found");
 
-  display.clearBuffer();
-  display.setFont(u8g2_font_ncenB14_tr);
-  drawCentered(30, "ARCADE");
-  display.setFont(u8g2_font_6x10_tf);
-  drawCentered(50, colorSensorFound ? "Sensor OK" : "Sensor missing");
-  display.sendBuffer();
-
-  beep(523, 100);
-  beep(659, 100);
-  beep(784, 150);
-  delay(700);
-
+  showSplash();
   calibrateStick();
   randomSeed(micros());
   lastFrameTime = millis();
@@ -820,5 +2388,5 @@ void loop() {
     leaveApp();
     return;
   }
-  appUpdates[currentApp]();
+  menuItems[currentApp].update();
 }
