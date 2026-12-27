@@ -267,81 +267,90 @@ uint16_t readLux() {
   return colorSensor.calculateLux(rawRed, rawGreen, rawBlue);
 }
 
-const int dotTextRows = 6;
-const int dotTextMaxColumns = 32;
-
-struct DotText {
-  bool pixels[dotTextRows][dotTextMaxColumns];
-  int firstColumn;
-  int lastColumn;
+struct PixelGlyph {
+  char letter;
+  uint8_t width;
+  const char* rows[7];
 };
 
-DotText titleDots;
-DotText versionDots;
+const PixelGlyph pixelGlyphs[] = {
+  {'I', 3, {"###", ".#.", ".#.", ".#.", ".#.", ".#.", "###"}},
+  {'N', 5, {"#...#", "##..#", "##..#", "#.#.#", "#..##", "#..##", "#...#"}},
+  {'P', 5, {"####.", "#...#", "#...#", "####.", "#....", "#....", "#...."}},
+  {'L', 5, {"#....", "#....", "#....", "#....", "#....", "#....", "#####"}},
+  {'A', 5, {".###.", "#...#", "#...#", "#####", "#...#", "#...#", "#...#"}},
+  {'C', 5, {".####", "#....", "#....", "#....", "#....", "#....", ".####"}},
+  {'E', 5, {"#####", "#....", "#....", "####.", "#....", "#....", "#####"}},
+  {'V', 5, {"#...#", "#...#", "#...#", "#...#", "#...#", ".#.#.", "..#.."}},
+  {'2', 5, {".###.", "#...#", "....#", "...#.", "..#..", ".#...", "#####"}}
+};
+const int pixelGlyphCount = sizeof(pixelGlyphs) / sizeof(pixelGlyphs[0]);
+const int pixelGlyphHeight = 7;
 
-void prepareDotText(DotText &target, const char* text) {
-  memset(target.pixels, 0, sizeof(target.pixels));
-  display.clearBuffer();
-  display.setFont(u8g2_font_4x6_tr);
-  display.setFontPosTop();
-  display.drawStr(0, 0, text);
-  display.setFontPosBaseline();
-  uint8_t* buffer = display.getBufferPtr();
-  target.firstColumn = dotTextMaxColumns;
-  target.lastColumn = 0;
-  for (int row = 0; row < dotTextRows; row++) {
-    for (int column = 0; column < dotTextMaxColumns; column++) {
-      bool lit = (buffer[(row / 8) * screenWidth + column] >> (row % 8)) & 1;
-      target.pixels[row][column] = lit;
-      if (lit) {
-        if (column < target.firstColumn) {
-          target.firstColumn = column;
-        }
-        if (column > target.lastColumn) {
-          target.lastColumn = column;
-        }
-      }
+const PixelGlyph* findGlyph(char letter) {
+  for (int index = 0; index < pixelGlyphCount; index++) {
+    if (pixelGlyphs[index].letter == letter) {
+      return &pixelGlyphs[index];
     }
   }
-  display.clearBuffer();
+  return nullptr;
 }
 
-void drawDotText(const DotText &source, int left, int top, int cell, int revealColumns, bool bold) {
-  int lastDrawn = source.lastColumn + (bold ? 1 : 0);
-  for (int row = 0; row < dotTextRows; row++) {
-    int shift = (dotTextRows - 1 - row) / 2;
-    for (int column = source.firstColumn; column <= lastDrawn; column++) {
-      bool lit = column <= source.lastColumn && source.pixels[row][column];
-      if (bold && column > source.firstColumn && source.pixels[row][column - 1]) {
-        lit = true;
-      }
-      if (lit && (column - source.firstColumn) < revealColumns) {
-        display.drawBox(left + (column - source.firstColumn + shift) * cell, top + row * cell, cell, cell);
+int pixelTextColumns(const char* text) {
+  int columns = 0;
+  for (int index = 0; text[index] != '\0'; index++) {
+    const PixelGlyph* glyph = findGlyph(text[index]);
+    if (glyph) {
+      columns += glyph->width + (text[index + 1] != '\0' ? 1 : 0);
+    }
+  }
+  return columns;
+}
+
+void drawPixelText(const char* text, int left, int top, int cell, int revealColumns) {
+  int cursor = 0;
+  for (int index = 0; text[index] != '\0'; index++) {
+    const PixelGlyph* glyph = findGlyph(text[index]);
+    if (!glyph) {
+      continue;
+    }
+    for (int row = 0; row < pixelGlyphHeight; row++) {
+      for (int column = 0; column < glyph->width; column++) {
+        if (glyph->rows[row][column] != '#' || cursor + column >= revealColumns) {
+          continue;
+        }
+        display.drawBox(left + (cursor + column) * cell, top + row * cell, cell, cell);
       }
     }
+    cursor += glyph->width + 1;
   }
 }
 
 void showSplash() {
-  prepareDotText(titleDots, "INPLACE");
-  prepareDotText(versionDots, "V2");
-  const int titleCell = 4;
-  const int versionCell = 3;
-  int titleWidth = (titleDots.lastColumn - titleDots.firstColumn + 3) * titleCell;
-  int versionWidth = (versionDots.lastColumn - versionDots.firstColumn + 4) * versionCell;
+  const char* title = "INPLACE";
+  const char* version = "V2";
+  const int titleCell = 3;
+  const int versionCell = 2;
+  int titleWidth = pixelTextColumns(title) * titleCell;
+  int versionWidth = pixelTextColumns(version) * versionCell;
   int titleLeft = (screenWidth - titleWidth) / 2;
   int versionLeft = titleLeft + titleWidth - versionWidth;
+  const int titleTop = 10;
+  const int versionTop = 40;
+  int totalColumns = pixelTextColumns(title);
 
-  for (int step = 0; step <= 38; step++) {
+  for (int step = 0; step <= totalColumns + 12; step++) {
     display.clearBuffer();
-    drawDotText(titleDots, titleLeft, 9, titleCell, step, false);
-    drawDotText(versionDots, versionLeft, 37, versionCell, step - 27, true);
+    drawPixelText(title, titleLeft, titleTop, titleCell, step);
+    drawPixelText(version, versionLeft, versionTop, versionCell, step - totalColumns + 4);
     display.sendBuffer();
-    delay(15);
+    delay(25);
   }
+  display.drawHLine(titleLeft, 34, titleWidth);
+  display.sendBuffer();
   beep(784, 70);
   beep(1047, 140);
-  delay(600);
+  delay(900);
 }
 
 bool scannerHold = false;
