@@ -2135,6 +2135,745 @@ void settingsUpdate() {
   display.sendBuffer();
 }
 
+const int doomMapSize = 16;
+const char* doomMap[doomMapSize] = {
+  "################",
+  "#..............#",
+  "#..............#",
+  "#..####..####..#",
+  "#..#........#..#",
+  "#..#........#..#",
+  "#..............#",
+  "#......##......#",
+  "#......##......#",
+  "#..............#",
+  "#..#........#..#",
+  "#..#........#..#",
+  "#..####..####..#",
+  "#..............#",
+  "#..............#",
+  "################"
+};
+
+const char* doomEnemySprite[16] = {
+  "..#..........#..",
+  "..##........##..",
+  "..###.####.###..",
+  "...##########...",
+  "..############..",
+  "..##--####--##..",
+  "..##--####--##..",
+  "..############..",
+  "...#-#-##-#-#...",
+  "...##########...",
+  "..############..",
+  ".##############.",
+  "###.########.###",
+  "##..########..##",
+  "#...###..###...#",
+  "....###..###...."
+};
+
+const char* doomCorpseSprite[16] = {
+  "................",
+  "................",
+  "................",
+  "................",
+  "................",
+  "................",
+  "................",
+  "................",
+  "................",
+  "................",
+  "................",
+  "................",
+  "....########....",
+  "..############..",
+  ".##-########-##.",
+  "..############.."
+};
+
+const char* doomHealthSprite[16] = {
+  "................",
+  "................",
+  "..############..",
+  "..############..",
+  "..#####--#####..",
+  "..#####--#####..",
+  "..##--------##..",
+  "..##--------##..",
+  "..#####--#####..",
+  "..#####--#####..",
+  "..############..",
+  "..############..",
+  "................",
+  "................",
+  "................",
+  "................"
+};
+
+const char* doomAmmoSprite[16] = {
+  "................",
+  "................",
+  "................",
+  "................",
+  "..############..",
+  "..#-##-##-##-#..",
+  "..#-##-##-##-#..",
+  "..#-##-##-##-#..",
+  "..#-##-##-##-#..",
+  "..#-##-##-##-#..",
+  "..#-##-##-##-#..",
+  "..############..",
+  "................",
+  "................",
+  "................",
+  "................"
+};
+
+const char* doomFireballSprite[16] = {
+  "................",
+  "................",
+  "................",
+  "................",
+  ".....######.....",
+  "....########....",
+  "...##########...",
+  "...####--####...",
+  "...####--####...",
+  "...##########...",
+  "....########....",
+  ".....######.....",
+  "................",
+  "................",
+  "................",
+  "................"
+};
+
+const float doomSpawnPoints[8][2] = {
+  {13.5f, 1.5f}, {1.5f, 13.5f}, {13.5f, 13.5f}, {7.5f, 5.5f},
+  {7.5f, 10.5f}, {13.5f, 7.5f}, {4.5f, 6.5f}, {10.5f, 6.5f}
+};
+const int doomSpawnCount = 8;
+const float doomPickupPoints[4][2] = {{7.5f, 1.5f}, {13.5f, 7.5f}, {7.5f, 13.5f}, {1.5f, 7.5f}};
+
+enum doomSpriteKind { doomKindEnemy, doomKindCorpse, doomKindHealth, doomKindAmmo, doomKindFireball };
+
+struct DoomEnemy {
+  float x;
+  float y;
+  int health;
+  bool alive;
+  bool awake;
+  unsigned long nextAttackTime;
+};
+
+struct DoomPickup {
+  float x;
+  float y;
+  int kind;
+  bool active;
+};
+
+struct DoomFireball {
+  float x;
+  float y;
+  float velocityX;
+  float velocityY;
+  bool active;
+};
+
+struct DoomSprite {
+  int kind;
+  float depth;
+  int screenX;
+};
+
+const int doomMaxEnemies = 7;
+const int doomPickupCount = 4;
+const int doomMaxFireballs = 5;
+const int doomMaxSprites = doomMaxEnemies + doomPickupCount + doomMaxFireballs;
+
+DoomEnemy doomEnemies[doomMaxEnemies];
+DoomPickup doomPickups[doomPickupCount];
+DoomFireball doomFireballs[doomMaxFireballs];
+DoomSprite doomSprites[doomMaxSprites];
+float doomZBuffer[screenWidth];
+int doomEnemyCount = 0;
+float doomPlayerX = 1.5f;
+float doomPlayerY = 1.5f;
+float doomPlayerAngle = 0.78f;
+float doomBobPhase = 0;
+float doomBobOffset = 0;
+int doomHealth = 100;
+int doomAmmo = 40;
+int doomKills = 0;
+int doomLevel = 1;
+int doomBest = 0;
+bool doomOver = false;
+unsigned long doomLastTime = 0;
+unsigned long doomFireCooldownUntil = 0;
+unsigned long doomMuzzleUntil = 0;
+unsigned long doomDamageUntil = 0;
+unsigned long doomBannerUntil = 0;
+
+bool doomIsWall(float x, float y) {
+  int cellX = (int)x;
+  int cellY = (int)y;
+  if (x < 0 || y < 0 || cellX >= doomMapSize || cellY >= doomMapSize) {
+    return true;
+  }
+  return doomMap[cellY][cellX] != '.';
+}
+
+bool doomCanStand(float x, float y, float radius) {
+  return !doomIsWall(x - radius, y - radius) && !doomIsWall(x + radius, y - radius) &&
+         !doomIsWall(x - radius, y + radius) && !doomIsWall(x + radius, y + radius);
+}
+
+bool doomLineOfSight(float fromX, float fromY, float toX, float toY) {
+  float deltaX = toX - fromX;
+  float deltaY = toY - fromY;
+  float distance = sqrt(deltaX * deltaX + deltaY * deltaY);
+  int steps = (int)(distance / 0.2f) + 1;
+  for (int step = 1; step < steps; step++) {
+    float fraction = (float)step / steps;
+    if (doomIsWall(fromX + deltaX * fraction, fromY + deltaY * fraction)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+void doomSpawnEnemies() {
+  int count = min(2 + doomLevel, doomMaxEnemies);
+  doomEnemyCount = 0;
+  for (int index = 0; index < doomSpawnCount && doomEnemyCount < count; index++) {
+    float x = doomSpawnPoints[index][0];
+    float y = doomSpawnPoints[index][1];
+    float deltaX = x - doomPlayerX;
+    float deltaY = y - doomPlayerY;
+    if (deltaX * deltaX + deltaY * deltaY < 16.0f) {
+      continue;
+    }
+    DoomEnemy &enemy = doomEnemies[doomEnemyCount];
+    enemy.x = x;
+    enemy.y = y;
+    enemy.health = 3;
+    enemy.alive = true;
+    enemy.awake = false;
+    enemy.nextAttackTime = millis() + 1500;
+    doomEnemyCount++;
+  }
+}
+
+void doomResetPickups() {
+  for (int index = 0; index < doomPickupCount; index++) {
+    doomPickups[index].x = doomPickupPoints[index][0];
+    doomPickups[index].y = doomPickupPoints[index][1];
+    doomPickups[index].kind = (index % 2 == 0) ? doomKindHealth : doomKindAmmo;
+    doomPickups[index].active = true;
+  }
+}
+
+void doomInit() {
+  doomPlayerX = 1.5f;
+  doomPlayerY = 1.5f;
+  doomPlayerAngle = 0.78f;
+  doomBobPhase = 0;
+  doomBobOffset = 0;
+  doomHealth = 100;
+  doomAmmo = 40;
+  doomKills = 0;
+  doomLevel = 1;
+  doomOver = false;
+  doomLastTime = millis();
+  doomFireCooldownUntil = 0;
+  doomMuzzleUntil = 0;
+  doomDamageUntil = 0;
+  doomBannerUntil = millis() + 1500;
+  for (int index = 0; index < doomMaxFireballs; index++) {
+    doomFireballs[index].active = false;
+  }
+  doomResetPickups();
+  doomSpawnEnemies();
+}
+
+void doomHurt(int amount) {
+  if (doomOver) {
+    return;
+  }
+  doomHealth -= amount;
+  doomDamageUntil = millis() + 250;
+  flashLed(100);
+  if (doomHealth <= 0) {
+    doomHealth = 0;
+    doomOver = true;
+    if (doomKills > doomBest) {
+      doomBest = doomKills;
+    }
+    playGameOverTone();
+  } else {
+    beep(150, 12);
+  }
+}
+
+void doomSpawnFireball(float fromX, float fromY) {
+  for (int index = 0; index < doomMaxFireballs; index++) {
+    if (!doomFireballs[index].active) {
+      float deltaX = doomPlayerX - fromX;
+      float deltaY = doomPlayerY - fromY;
+      float distance = sqrt(deltaX * deltaX + deltaY * deltaY);
+      if (distance < 0.01f) {
+        return;
+      }
+      doomFireballs[index].x = fromX;
+      doomFireballs[index].y = fromY;
+      doomFireballs[index].velocityX = deltaX / distance * 3.4f;
+      doomFireballs[index].velocityY = deltaY / distance * 3.4f;
+      doomFireballs[index].active = true;
+      return;
+    }
+  }
+}
+
+void doomFire(unsigned long now) {
+  if (now < doomFireCooldownUntil) {
+    return;
+  }
+  if (doomAmmo <= 0) {
+    beep(200, 10);
+    return;
+  }
+  doomAmmo--;
+  doomFireCooldownUntil = now + 250;
+  doomMuzzleUntil = now + 90;
+  beep(180, 8);
+
+  float directionX = cos(doomPlayerAngle);
+  float directionY = sin(doomPlayerAngle);
+  float wallDepth = doomZBuffer[screenWidth / 2];
+  int target = -1;
+  float targetDepth = 100.0f;
+  for (int index = 0; index < doomEnemyCount; index++) {
+    if (!doomEnemies[index].alive) {
+      continue;
+    }
+    float relativeX = doomEnemies[index].x - doomPlayerX;
+    float relativeY = doomEnemies[index].y - doomPlayerY;
+    float depth = relativeX * directionX + relativeY * directionY;
+    float lateral = -relativeX * directionY + relativeY * directionX;
+    if (depth > 0.3f && depth < wallDepth && fabs(lateral) < 0.32f && depth < targetDepth) {
+      target = index;
+      targetDepth = depth;
+    }
+  }
+  if (target >= 0) {
+    DoomEnemy &enemy = doomEnemies[target];
+    enemy.health -= random(1, 3);
+    enemy.awake = true;
+    if (enemy.health <= 0) {
+      enemy.alive = false;
+      doomKills++;
+      flashLed(120);
+      beep(300, 20);
+    }
+  }
+}
+
+void doomDrawSprite(uint8_t* buffer, const DoomSprite &sprite, int horizon) {
+  const char* const* bitmap = doomEnemySprite;
+  float scale = 0.9f;
+  if (sprite.kind == doomKindCorpse) {
+    bitmap = doomCorpseSprite;
+  } else if (sprite.kind == doomKindHealth) {
+    bitmap = doomHealthSprite;
+    scale = 0.4f;
+  } else if (sprite.kind == doomKindAmmo) {
+    bitmap = doomAmmoSprite;
+    scale = 0.4f;
+  } else if (sprite.kind == doomKindFireball) {
+    bitmap = doomFireballSprite;
+    scale = 0.35f;
+  }
+  int fullHeight = (int)(screenHeight / sprite.depth);
+  int size = (int)(fullHeight * scale);
+  if (size < 2) {
+    return;
+  }
+  int bottomY = horizon + fullHeight / 2;
+  if (sprite.kind == doomKindFireball) {
+    bottomY = horizon + size / 2;
+  }
+  int topY = bottomY - size;
+  int leftX = sprite.screenX - size / 2;
+  int firstColumn = max(leftX, 0);
+  int lastColumn = min(leftX + size, screenWidth);
+  int firstRow = max(topY, 0);
+  int lastRow = min(bottomY, screenHeight);
+  for (int column = firstColumn; column < lastColumn; column++) {
+    if (sprite.depth >= doomZBuffer[column]) {
+      continue;
+    }
+    int textureX = (column - leftX) * 16 / size;
+    for (int y = firstRow; y < lastRow; y++) {
+      int textureY = (y - topY) * 16 / size;
+      char pixel = bitmap[textureY][textureX];
+      int index = (y >> 3) * screenWidth + column;
+      if (pixel == '#') {
+        buffer[index] |= (1 << (y & 7));
+      } else if (pixel == '-') {
+        buffer[index] &= ~(1 << (y & 7));
+      }
+    }
+  }
+}
+
+bool doomShade(int level, int x, int y) {
+  if (level <= 0) {
+    return true;
+  }
+  if (level == 1) {
+    return ((x + y) & 1) == 0;
+  }
+  if (level == 2) {
+    return (x & 1) == 0 && (y & 1) == 0;
+  }
+  return (x & 3) == 0 && (y & 1) == 0;
+}
+
+void doomRenderWorld(uint8_t* buffer, int horizon) {
+  float directionX = cos(doomPlayerAngle);
+  float directionY = sin(doomPlayerAngle);
+  float planeX = -directionY * 0.66f;
+  float planeY = directionX * 0.66f;
+
+  for (int column = 0; column < screenWidth; column++) {
+    float cameraX = 2.0f * column / screenWidth - 1.0f;
+    float rayX = directionX + planeX * cameraX;
+    float rayY = directionY + planeY * cameraX;
+    int mapX = (int)doomPlayerX;
+    int mapY = (int)doomPlayerY;
+    float deltaX = (rayX == 0.0f) ? 1e30f : fabs(1.0f / rayX);
+    float deltaY = (rayY == 0.0f) ? 1e30f : fabs(1.0f / rayY);
+    int stepX = rayX < 0 ? -1 : 1;
+    int stepY = rayY < 0 ? -1 : 1;
+    float sideX = rayX < 0 ? (doomPlayerX - mapX) * deltaX : (mapX + 1.0f - doomPlayerX) * deltaX;
+    float sideY = rayY < 0 ? (doomPlayerY - mapY) * deltaY : (mapY + 1.0f - doomPlayerY) * deltaY;
+    int side = 0;
+    for (int guard = 0; guard < 32; guard++) {
+      if (sideX < sideY) {
+        sideX += deltaX;
+        mapX += stepX;
+        side = 0;
+      } else {
+        sideY += deltaY;
+        mapY += stepY;
+        side = 1;
+      }
+      if (mapX < 0 || mapY < 0 || mapX >= doomMapSize || mapY >= doomMapSize || doomMap[mapY][mapX] != '.') {
+        break;
+      }
+    }
+    float distance = side == 0 ? sideX - deltaX : sideY - deltaY;
+    if (distance < 0.05f) {
+      distance = 0.05f;
+    }
+    doomZBuffer[column] = distance;
+
+    int lineHeight = (int)(screenHeight / distance);
+    int top = horizon - lineHeight / 2;
+    int bottom = horizon + lineHeight / 2;
+    int level = distance < 2.0f ? 0 : (distance < 4.0f ? 1 : (distance < 6.5f ? 2 : 3));
+    if (side == 1 && level < 3) {
+      level++;
+    }
+    int startY = max(top, 0);
+    int endY = min(bottom, screenHeight - 1);
+    for (int y = startY; y <= endY; y++) {
+      if (y == top || y == bottom || doomShade(level, column, y)) {
+        buffer[(y >> 3) * screenWidth + column] |= (1 << (y & 7));
+      }
+    }
+    for (int y = max(endY + 1, horizon); y < screenHeight; y++) {
+      int spacing = 2 + (screenHeight - 1 - y) / 7;
+      if ((y & 1) == 0 && ((column + (y >> 1)) % spacing) == 0) {
+        buffer[(y >> 3) * screenWidth + column] |= (1 << (y & 7));
+      }
+    }
+  }
+}
+
+void doomRenderSprites(uint8_t* buffer, int horizon) {
+  float directionX = cos(doomPlayerAngle);
+  float directionY = sin(doomPlayerAngle);
+  float planeX = -directionY * 0.66f;
+  float planeY = directionX * 0.66f;
+  float inverseDeterminant = 1.0f / (planeX * directionY - directionX * planeY);
+  int spriteCount = 0;
+
+  for (int index = 0; index < doomMaxSprites; index++) {
+    float x = 0;
+    float y = 0;
+    int kind = -1;
+    if (index < doomEnemyCount) {
+      x = doomEnemies[index].x;
+      y = doomEnemies[index].y;
+      kind = doomEnemies[index].alive ? doomKindEnemy : doomKindCorpse;
+    } else if (index >= doomMaxEnemies && index < doomMaxEnemies + doomPickupCount) {
+      DoomPickup &pickup = doomPickups[index - doomMaxEnemies];
+      if (pickup.active) {
+        x = pickup.x;
+        y = pickup.y;
+        kind = pickup.kind;
+      }
+    } else if (index >= doomMaxEnemies + doomPickupCount) {
+      DoomFireball &fireball = doomFireballs[index - doomMaxEnemies - doomPickupCount];
+      if (fireball.active) {
+        x = fireball.x;
+        y = fireball.y;
+        kind = doomKindFireball;
+      }
+    }
+    if (kind < 0) {
+      continue;
+    }
+    float relativeX = x - doomPlayerX;
+    float relativeY = y - doomPlayerY;
+    float transformX = inverseDeterminant * (directionY * relativeX - directionX * relativeY);
+    float transformY = inverseDeterminant * (-planeY * relativeX + planeX * relativeY);
+    if (transformY < 0.2f) {
+      continue;
+    }
+    DoomSprite &sprite = doomSprites[spriteCount++];
+    sprite.kind = kind;
+    sprite.depth = transformY;
+    sprite.screenX = (int)((screenWidth / 2) * (1.0f + transformX / transformY));
+  }
+
+  for (int first = 1; first < spriteCount; first++) {
+    DoomSprite current = doomSprites[first];
+    int second = first - 1;
+    while (second >= 0 && doomSprites[second].depth < current.depth) {
+      doomSprites[second + 1] = doomSprites[second];
+      second--;
+    }
+    doomSprites[second + 1] = current;
+  }
+  for (int index = 0; index < spriteCount; index++) {
+    doomDrawSprite(buffer, doomSprites[index], horizon);
+  }
+}
+
+void doomDrawWeapon(unsigned long now) {
+  int sway = (int)(doomBobOffset * 2.0f);
+  int recoil = now < doomMuzzleUntil ? 3 : 0;
+  int baseX = 64 + sway;
+  display.setDrawColor(0);
+  display.drawBox(baseX - 6, 46 + recoil, 13, 18);
+  display.setDrawColor(1);
+  display.drawBox(baseX - 1, 44 + recoil, 3, 6);
+  display.drawBox(baseX - 4, 50 + recoil, 9, 6);
+  display.drawBox(baseX - 3, 56 + recoil, 7, 8);
+  display.setDrawColor(0);
+  display.drawVLine(baseX, 52 + recoil, 3);
+  display.setDrawColor(1);
+  if (now < doomMuzzleUntil) {
+    display.drawDisc(baseX, 40, 3);
+    display.drawLine(baseX, 34, baseX, 43);
+    display.drawLine(baseX - 5, 37, baseX + 5, 43);
+    display.drawLine(baseX + 5, 37, baseX - 5, 43);
+  }
+}
+
+void doomDrawHud(unsigned long now) {
+  char text[20];
+  display.setDrawColor(2);
+  display.drawPixel(64, 28);
+  display.drawPixel(64, 36);
+  display.drawPixel(60, 32);
+  display.drawPixel(68, 32);
+  display.setDrawColor(1);
+
+  display.setFont(u8g2_font_5x7_tr);
+  snprintf(text, sizeof(text), "HP %d", doomHealth);
+  display.setDrawColor(0);
+  display.drawBox(0, 56, display.getStrWidth(text) + 3, 8);
+  display.setDrawColor(1);
+  display.drawStr(1, 63, text);
+
+  snprintf(text, sizeof(text), "AM %d", doomAmmo);
+  int ammoWidth = display.getStrWidth(text);
+  display.setDrawColor(0);
+  display.drawBox(screenWidth - ammoWidth - 3, 56, ammoWidth + 3, 8);
+  display.setDrawColor(1);
+  display.drawStr(screenWidth - ammoWidth - 1, 63, text);
+
+  snprintf(text, sizeof(text), "K%d L%d", doomKills, doomLevel);
+  drawScore(text);
+
+  if (now < doomBannerUntil) {
+    snprintf(text, sizeof(text), "LEVEL %d", doomLevel);
+    display.setFont(u8g2_font_ncenB10_tr);
+    int width = display.getStrWidth(text);
+    display.setDrawColor(0);
+    display.drawBox(64 - width / 2 - 4, 12, width + 8, 16);
+    display.setDrawColor(1);
+    display.drawFrame(64 - width / 2 - 4, 12, width + 8, 16);
+    drawCentered(25, text);
+  }
+  if (now < doomDamageUntil && (now / 50) % 2 == 0) {
+    display.setDrawColor(2);
+    display.drawBox(0, 0, screenWidth, screenHeight);
+    display.setDrawColor(1);
+  }
+}
+
+void doomUpdate() {
+  if (doomOver) {
+    drawGameOver("DOOM", doomKills, doomBest);
+    if (buttonPressedEvent) {
+      doomInit();
+    }
+    return;
+  }
+
+  unsigned long now = millis();
+  float deltaTime = constrain((now - doomLastTime) / 1000.0f, 0.0f, 0.08f);
+  doomLastTime = now;
+
+  float forward = abs(stickY) > joystickDeadZone ? -stickY / 1900.0f : 0.0f;
+  float turn = abs(stickX) > joystickDeadZone ? stickX / 1900.0f : 0.0f;
+  forward = constrain(forward, -1.0f, 1.0f);
+  turn = constrain(turn, -1.0f, 1.0f);
+  doomPlayerAngle += turn * 2.4f * deltaTime;
+  float moveDistance = forward * 2.4f * deltaTime;
+  float newX = doomPlayerX + cos(doomPlayerAngle) * moveDistance;
+  float newY = doomPlayerY + sin(doomPlayerAngle) * moveDistance;
+  if (doomCanStand(newX, doomPlayerY, 0.22f)) {
+    doomPlayerX = newX;
+  }
+  if (doomCanStand(doomPlayerX, newY, 0.22f)) {
+    doomPlayerY = newY;
+  }
+  bool moving = fabs(forward) > 0.1f;
+  if (moving) {
+    doomBobPhase += deltaTime * 9.0f;
+  }
+  float bobTarget = moving ? sin(doomBobPhase) * 1.5f : 0.0f;
+  doomBobOffset += (bobTarget - doomBobOffset) * 0.3f;
+
+  if (buttonPressedEvent) {
+    doomFire(now);
+  }
+
+  int aliveCount = 0;
+  for (int index = 0; index < doomEnemyCount; index++) {
+    DoomEnemy &enemy = doomEnemies[index];
+    if (!enemy.alive) {
+      continue;
+    }
+    aliveCount++;
+    float deltaX = doomPlayerX - enemy.x;
+    float deltaY = doomPlayerY - enemy.y;
+    float distance = sqrt(deltaX * deltaX + deltaY * deltaY);
+    if (distance < 0.01f) {
+      continue;
+    }
+    bool sees = doomLineOfSight(enemy.x, enemy.y, doomPlayerX, doomPlayerY);
+    if (!enemy.awake && sees && distance < 8.0f) {
+      enemy.awake = true;
+    }
+    if (!enemy.awake) {
+      continue;
+    }
+    if (distance > 2.2f || !sees) {
+      float moveX = deltaX / distance * 0.9f * deltaTime;
+      float moveY = deltaY / distance * 0.9f * deltaTime;
+      if (doomCanStand(enemy.x + moveX, enemy.y, 0.25f)) {
+        enemy.x += moveX;
+      }
+      if (doomCanStand(enemy.x, enemy.y + moveY, 0.25f)) {
+        enemy.y += moveY;
+      }
+    }
+    if (sees && now >= enemy.nextAttackTime) {
+      if (distance < 1.2f) {
+        doomHurt(8);
+      } else if (distance < 7.0f) {
+        doomSpawnFireball(enemy.x, enemy.y);
+      }
+      enemy.nextAttackTime = now + random(1400, 2400);
+    }
+  }
+
+  for (int index = 0; index < doomMaxFireballs; index++) {
+    DoomFireball &fireball = doomFireballs[index];
+    if (!fireball.active) {
+      continue;
+    }
+    fireball.x += fireball.velocityX * deltaTime;
+    fireball.y += fireball.velocityY * deltaTime;
+    if (doomIsWall(fireball.x, fireball.y)) {
+      fireball.active = false;
+      continue;
+    }
+    float deltaX = doomPlayerX - fireball.x;
+    float deltaY = doomPlayerY - fireball.y;
+    if (deltaX * deltaX + deltaY * deltaY < 0.16f) {
+      fireball.active = false;
+      doomHurt(10);
+    }
+  }
+  if (doomOver) {
+    return;
+  }
+
+  for (int index = 0; index < doomPickupCount; index++) {
+    DoomPickup &pickup = doomPickups[index];
+    if (!pickup.active) {
+      continue;
+    }
+    float deltaX = doomPlayerX - pickup.x;
+    float deltaY = doomPlayerY - pickup.y;
+    if (deltaX * deltaX + deltaY * deltaY < 0.3f) {
+      if (pickup.kind == doomKindHealth && doomHealth < 100) {
+        doomHealth = min(100, doomHealth + 25);
+        pickup.active = false;
+        beep(1200, 25);
+      } else if (pickup.kind == doomKindAmmo) {
+        doomAmmo += 15;
+        pickup.active = false;
+        beep(1000, 25);
+      }
+    }
+  }
+
+  if (aliveCount == 0) {
+    doomLevel++;
+    doomHealth = min(100, doomHealth + 20);
+    doomAmmo += 20;
+    for (int index = 0; index < doomMaxFireballs; index++) {
+      doomFireballs[index].active = false;
+    }
+    doomResetPickups();
+    doomSpawnEnemies();
+    doomBannerUntil = now + 1500;
+    beep(800, 60);
+    beep(1100, 60);
+    beep(1500, 100);
+  }
+
+  int horizon = screenHeight / 2 + (int)doomBobOffset;
+  display.clearBuffer();
+  uint8_t* buffer = display.getBufferPtr();
+  doomRenderWorld(buffer, horizon);
+  doomRenderSprites(buffer, horizon);
+  doomDrawWeapon(now);
+  doomDrawHud(now);
+  display.sendBuffer();
+}
+
 typedef void (*AppFunction)();
 
 struct MenuItem {
@@ -2155,6 +2894,7 @@ MenuItem menuItems[] = {
   {"Piano", "SOUND", 7, pianoInit, pianoUpdate},
   {"Metronome", "SOUND", 8, metronomeInit, metronomeUpdate},
   {"Settings", "SYSTEM", 16, settingsInit, settingsUpdate},
+  {"Doom", "GAMES", 17, doomInit, doomUpdate},
   {"Color Match", "GAMES", 5, matchInit, matchUpdate},
   {"Snake", "GAMES", 9, snakeInit, snakeUpdate},
   {"Pong", "GAMES", 10, pongInit, pongUpdate},
@@ -2260,6 +3000,16 @@ void drawIcon(int iconId, int x, int y) {
       display.drawLine(x + 7, y, x + 3, y + 6);
       display.drawLine(x + 3, y + 6, x + 8, y + 6);
       display.drawLine(x + 8, y + 6, x + 4, y + 11);
+      break;
+    case 17:
+      display.drawBox(x + 2, y + 3, 8, 7);
+      display.drawLine(x + 2, y + 3, x, y);
+      display.drawLine(x + 9, y + 3, x + 11, y);
+      display.setDrawColor(0);
+      display.drawPixel(x + 4, y + 5);
+      display.drawPixel(x + 7, y + 5);
+      display.drawHLine(x + 4, y + 8, 4);
+      display.setDrawColor(1);
       break;
     default:
       display.drawCircle(x + 6, y + 6, 3);
