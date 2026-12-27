@@ -9,6 +9,7 @@ const int joystickYPin = D1;
 const int buttonPin = D2;
 const int speakerPin = D6;
 const int ledPin = D8;
+const int led2pin = D7;
 
 const int screenWidth = 128;
 const int screenHeight = 64;
