@@ -190,19 +190,30 @@ void drawTriangleOutline(int x0, int y0, int x1, int y1, int x2, int y2) {
   display.drawLine(x2, y2, x0, y0);
 }
 
+void drawScore(const char* text) {
+  display.setFont(u8g2_font_5x7_tr);
+  int width = display.getStrWidth(text);
+  int left = screenWidth - width - 3;
+  display.setDrawColor(0);
+  display.drawBox(left - 2, 0, width + 4, 9);
+  display.setDrawColor(1);
+  display.drawStr(left, 7, text);
+}
+
 void drawGameOver(const char* title, int score, int best) {
   char buffer[32];
   display.clearBuffer();
-  drawHeader(title, "GAME OVER");
-  display.drawRFrame(8, 14, 112, 48, 4);
+  display.drawRFrame(6, 6, 116, 52, 4);
+  display.setFont(u8g2_font_5x7_tr);
+  drawCentered(17, title);
   display.setFont(u8g2_font_ncenB10_tr);
-  drawCentered(32, "GAME OVER");
+  drawCentered(33, "GAME OVER");
   display.setFont(u8g2_font_6x10_tf);
   snprintf(buffer, sizeof(buffer), "SCORE %d  BEST %d", score, best);
-  drawCentered(46, buffer);
+  drawCentered(45, buffer);
   if ((millis() / 500) % 2 == 0) {
     display.setFont(u8g2_font_5x7_tr);
-    drawCentered(58, "PRESS TO RETRY");
+    drawCentered(54, "PRESS TO RETRY");
   }
   display.sendBuffer();
 }
@@ -295,17 +306,17 @@ void prepareDotText(DotText &target, const char* text) {
   display.clearBuffer();
 }
 
-void drawDotText(const DotText &source, int left, int top, int cell, int revealColumns) {
+void drawDotText(const DotText &source, int left, int top, int cell, int revealColumns, bool bold) {
+  int lastDrawn = source.lastColumn + (bold ? 1 : 0);
   for (int row = 0; row < dotTextRows; row++) {
     int shift = (dotTextRows - 1 - row) / 2;
-    for (int column = source.firstColumn; column <= source.lastColumn; column++) {
-      int dotX = left + (column - source.firstColumn + shift) * cell;
-      int dotY = top + row * cell;
-      bool revealed = (column - source.firstColumn) < revealColumns;
-      if (source.pixels[row][column] && revealed) {
-        display.drawBox(dotX, dotY, cell - 1, cell - 1);
-      } else {
-        display.drawPixel(dotX + (cell - 1) / 2, dotY + (cell - 1) / 2);
+    for (int column = source.firstColumn; column <= lastDrawn; column++) {
+      bool lit = column <= source.lastColumn && source.pixels[row][column];
+      if (bold && column > source.firstColumn && source.pixels[row][column - 1]) {
+        lit = true;
+      }
+      if (lit && (column - source.firstColumn) < revealColumns) {
+        display.drawBox(left + (column - source.firstColumn + shift) * cell, top + row * cell, cell, cell);
       }
     }
   }
@@ -316,44 +327,21 @@ void showSplash() {
   prepareDotText(versionDots, "V2");
   const int titleCell = 4;
   const int versionCell = 3;
-  const int totalSteps = 60;
-  const char* lineOne = "RETRO-FUTURE OS";
-  const char* lineTwo = "CORE ONLINE";
-  int titleCells = titleDots.lastColumn - titleDots.firstColumn + 3;
-  int versionCells = versionDots.lastColumn - versionDots.firstColumn + 3;
-  int titleLeft = (screenWidth - (titleCells * titleCell - 1)) / 2;
-  int versionLeft = 121 - (versionCells * versionCell - 1);
+  int titleWidth = (titleDots.lastColumn - titleDots.firstColumn + 3) * titleCell;
+  int versionWidth = (versionDots.lastColumn - versionDots.firstColumn + 4) * versionCell;
+  int titleLeft = (screenWidth - titleWidth) / 2;
+  int versionLeft = titleLeft + titleWidth - versionWidth;
 
-  for (int step = 0; step <= totalSteps; step++) {
-    char typed[20];
+  for (int step = 0; step <= 38; step++) {
     display.clearBuffer();
-    display.drawRFrame(0, 0, screenWidth, screenHeight, 3);
-    display.drawRFrame(2, 2, screenWidth - 4, screenHeight - 4, 2);
-    drawDotText(titleDots, titleLeft, 8, titleCell, step - 2);
-    drawDotText(versionDots, versionLeft, 34, versionCell, step - 28);
-
-    display.setFont(u8g2_font_4x6_tr);
-    int typedOne = constrain(step - 30, 0, (int)strlen(lineOne));
-    snprintf(typed, sizeof(typed), "%.*s", typedOne, lineOne);
-    display.drawStr(8, 42, typed);
-    int typedTwo = constrain(step - 40, 0, (int)strlen(lineTwo));
-    snprintf(typed, sizeof(typed), "%.*s", typedTwo, lineTwo);
-    display.drawStr(8, 50, typed);
-
-    display.drawFrame(8, 54, 112, 6);
-    display.drawBox(10, 56, step * 108 / totalSteps, 2);
+    drawDotText(titleDots, titleLeft, 9, titleCell, step, false);
+    drawDotText(versionDots, versionLeft, 37, versionCell, step - 27, true);
     display.sendBuffer();
-
-    if (step == 30) {
-      beep(880, 25);
-    }
-    delay(10);
+    delay(15);
   }
-  beep(523, 70);
-  beep(659, 70);
   beep(784, 70);
   beep(1047, 140);
-  delay(400);
+  delay(600);
 }
 
 bool scannerHold = false;
@@ -469,17 +457,18 @@ void matchUpdate() {
   snprintf(scoreText, sizeof(scoreText), "SCORE %d", matchScore);
 
   display.clearBuffer();
-  drawHeader("COLOR MATCH", scoreText);
   display.setFont(u8g2_font_5x7_tr);
-  display.drawStr(4, 19, "FIND:");
-  drawText(70, 19, "SEE:%s", colorLabels[detected]);
-  display.drawRFrame(8, 23, 112, 24, 5);
+  display.drawStr(3, 7, "FIND");
+  display.drawRFrame(4, 11, 120, 28, 5);
   display.setFont(u8g2_font_ncenB14_tr);
-  drawCentered(42, colorLabels[matchTarget]);
-  display.drawFrame(1, 50, 126, 6);
-  display.drawBox(2, 51, holdWidth, 4);
-  display.drawFrame(1, 58, 126, 5);
-  display.drawBox(2, 59, (int)(timeLeft * 124 / matchDurationMs), 3);
+  drawCentered(32, colorLabels[matchTarget]);
+  display.setFont(u8g2_font_5x7_tr);
+  drawText(4, 48, "SEE: %s", colorLabels[detected]);
+  display.drawFrame(1, 51, 126, 6);
+  display.drawBox(2, 52, holdWidth, 4);
+  display.drawFrame(1, 58, 126, 6);
+  display.drawBox(2, 59, (int)(timeLeft * 124 / matchDurationMs), 4);
+  drawScore(scoreText);
   display.sendBuffer();
 }
 
@@ -899,11 +888,11 @@ void metronomeUpdate() {
   display.sendBuffer();
 }
 
-const int gridColumns = 15;
-const int gridRows = 6;
+const int gridColumns = 16;
+const int gridRows = 8;
 const int cellSize = 8;
-const int gridLeft = 4;
-const int gridTop = 12;
+const int gridLeft = 0;
+const int gridTop = 0;
 const int maxSnakeLength = gridColumns * gridRows;
 int snakeX[maxSnakeLength];
 int snakeY[maxSnakeLength];
@@ -977,13 +966,12 @@ void snakeUpdate() {
   int stepMs = max(80, 200 - snakeScore * 6);
   if (millis() - snakeLastMove >= (unsigned long)stepMs) {
     snakeLastMove = millis();
-    int newX = snakeX[0] + snakeDirectionX;
-    int newY = snakeY[0] + snakeDirectionY;
-    bool outside = newX < 0 || newX >= gridColumns || newY < 0 || newY >= gridRows;
+    int newX = (snakeX[0] + snakeDirectionX + gridColumns) % gridColumns;
+    int newY = (snakeY[0] + snakeDirectionY + gridRows) % gridRows;
     bool eats = (newX == foodX && newY == foodY);
     int checkLength = eats ? snakeLength : snakeLength - 1;
 
-    if (outside || snakeHits(newX, newY, checkLength)) {
+    if (snakeHits(newX, newY, checkLength)) {
       snakeOver = true;
       if (snakeScore > snakeBest) {
         snakeBest = snakeScore;
@@ -1012,30 +1000,46 @@ void snakeUpdate() {
   }
 
   char scoreText[16];
-  snprintf(scoreText, sizeof(scoreText), "SCORE %d", snakeScore);
+  snprintf(scoreText, sizeof(scoreText), "%d", snakeScore);
   display.clearBuffer();
-  drawHeader("SNAKE", scoreText);
-  display.drawFrame(gridLeft - 2, gridTop - 2, gridColumns * cellSize + 4, gridRows * cellSize + 4);
-  for (int index = 1; index < snakeLength; index++) {
-    display.drawRBox(gridLeft + snakeX[index] * cellSize + 1, gridTop + snakeY[index] * cellSize + 1, cellSize - 2, cellSize - 2, 1);
+  for (int index = 0; index < snakeLength; index++) {
+    int cellX = gridLeft + snakeX[index] * cellSize;
+    int cellY = gridTop + snakeY[index] * cellSize;
+    display.drawBox(cellX + 1, cellY + 1, cellSize - 2, cellSize - 2);
+    if (index + 1 < snakeLength) {
+      int deltaX = snakeX[index + 1] - snakeX[index];
+      int deltaY = snakeY[index + 1] - snakeY[index];
+      if (deltaY == 0 && abs(deltaX) == 1) {
+        display.drawBox(cellX + (deltaX > 0 ? cellSize - 1 : -1), cellY + 1, 2, cellSize - 2);
+      } else if (deltaX == 0 && abs(deltaY) == 1) {
+        display.drawBox(cellX + 1, cellY + (deltaY > 0 ? cellSize - 1 : -1), cellSize - 2, 2);
+      } else {
+        int otherX = gridLeft + snakeX[index + 1] * cellSize;
+        int otherY = gridTop + snakeY[index + 1] * cellSize;
+        if (abs(deltaX) > 1) {
+          display.drawBox(deltaX > 0 ? cellX : cellX + cellSize - 1, cellY + 1, 1, cellSize - 2);
+          display.drawBox(deltaX > 0 ? otherX + cellSize - 1 : otherX, otherY + 1, 1, cellSize - 2);
+        } else {
+          display.drawBox(cellX + 1, deltaY > 0 ? cellY : cellY + cellSize - 1, cellSize - 2, 1);
+          display.drawBox(otherX + 1, deltaY > 0 ? otherY + cellSize - 1 : otherY, cellSize - 2, 1);
+        }
+      }
+    }
   }
   int headX = gridLeft + snakeX[0] * cellSize;
   int headY = gridTop + snakeY[0] * cellSize;
-  display.drawBox(headX, headY, cellSize, cellSize);
   display.setDrawColor(0);
   int frontX = headX + 3 + snakeMovedX * 2;
   int frontY = headY + 3 + snakeMovedY * 2;
   display.drawPixel(frontX + abs(snakeMovedY), frontY + abs(snakeMovedX));
   display.drawPixel(frontX - abs(snakeMovedY), frontY - abs(snakeMovedX));
   display.setDrawColor(1);
-  int foodCenterX = gridLeft + foodX * cellSize + 4;
-  int foodCenterY = gridTop + foodY * cellSize + 5;
-  display.drawDisc(foodCenterX, foodCenterY, 2);
-  display.drawPixel(foodCenterX, foodCenterY - 3);
+  display.drawFrame(gridLeft + foodX * cellSize + 1, gridTop + foodY * cellSize + 1, cellSize - 2, cellSize - 2);
+  drawScore(scoreText);
   display.sendBuffer();
 }
 
-const int pongTop = 10;
+const int pongTop = 0;
 const int paddleHeight = 14;
 const int paddleWidth = 3;
 const int paddleX = 5;
@@ -1119,13 +1123,13 @@ void pongUpdate() {
   char scoreText[16];
   snprintf(scoreText, sizeof(scoreText), "HITS %d", pongScore);
   display.clearBuffer();
-  drawHeader("PONG", scoreText);
   for (int y = pongTop; y < screenHeight; y += 4) {
     display.drawVLine(63, y, 2);
   }
   display.drawBox(screenWidth - 2, pongTop, 2, screenHeight - pongTop);
   display.drawRBox(paddleX, (int)paddleY, paddleWidth, paddleHeight, 1);
   display.drawBox((int)ballX, (int)ballY, ballSize, ballSize);
+  drawScore(scoreText);
   display.sendBuffer();
 }
 
@@ -1134,7 +1138,7 @@ const int brickColumns = 10;
 const int brickWidth = 12;
 const int brickPitchY = 6;
 const int brickLeft = 4;
-const int brickTop = 14;
+const int brickTop = 10;
 const int breakPaddleWidth = 20;
 const int breakPaddleY = 60;
 bool brickAlive[brickRows][brickColumns];
@@ -1207,8 +1211,8 @@ void breakoutUpdate() {
       breakBallX = screenWidth - 1 - ballSize;
       breakVelocityX = -breakVelocityX;
     }
-    if (breakBallY < headerHeight + 1) {
-      breakBallY = headerHeight + 1;
+    if (breakBallY < 0) {
+      breakBallY = 0;
       breakVelocityY = -breakVelocityY;
     }
 
@@ -1270,12 +1274,6 @@ void breakoutUpdate() {
   char scoreText[16];
   snprintf(scoreText, sizeof(scoreText), "%d  LV%d", breakScore, breakLevel);
   display.clearBuffer();
-  drawHeader("BREAKOUT", scoreText);
-  display.setDrawColor(0);
-  for (int life = 0; life < breakLives; life++) {
-    display.drawBox(66 + life * 6, 2, 4, 5);
-  }
-  display.setDrawColor(1);
   for (int row = 0; row < brickRows; row++) {
     for (int column = 0; column < brickColumns; column++) {
       if (!brickAlive[row][column]) {
@@ -1293,6 +1291,13 @@ void breakoutUpdate() {
   }
   display.drawRBox((int)breakPaddleX, breakPaddleY, breakPaddleWidth, 3, 1);
   display.drawBox((int)breakBallX, (int)breakBallY, ballSize, ballSize);
+  display.setDrawColor(0);
+  display.drawBox(0, 0, breakLives * 6 + 4, 8);
+  display.setDrawColor(1);
+  for (int life = 0; life < breakLives; life++) {
+    display.drawBox(2 + life * 6, 1, 4, 5);
+  }
+  drawScore(scoreText);
   if (!breakLaunched && (millis() / 400) % 2 == 0) {
     display.setFont(u8g2_font_5x7_tr);
     drawCentered(52, "PRESS TO LAUNCH");
@@ -1302,7 +1307,7 @@ void breakoutUpdate() {
 
 const int flappyBirdX = 30;
 const int flappyPipeWidth = 14;
-const int flappyGapHeight = 24;
+const int flappyGapHeight = 34;
 const int flappyGroundY = 58;
 const int flappyPipeCount = 3;
 const int flappyPipeSpacing = 52;
@@ -1319,7 +1324,7 @@ bool flappyStarted = false;
 bool flappyOver = false;
 
 int flappyRandomGap() {
-  return random(headerHeight + 5, flappyGroundY - flappyGapHeight - 5);
+  return random(6, flappyGroundY - flappyGapHeight - 5);
 }
 
 void flappyInit() {
@@ -1361,8 +1366,8 @@ void flappyUpdate() {
     flappyVelocity += 0.32;
     flappyBirdY += flappyVelocity;
     flappyGroundOffset += speed;
-    if (flappyBirdY < headerHeight + 5) {
-      flappyBirdY = headerHeight + 5;
+    if (flappyBirdY < 5) {
+      flappyBirdY = 5;
       flappyVelocity = 0;
     }
 
@@ -1413,7 +1418,6 @@ void flappyUpdate() {
   char scoreText[16];
   snprintf(scoreText, sizeof(scoreText), "SCORE %d", flappyScore);
   display.clearBuffer();
-  drawHeader("FLAPPY", scoreText);
   for (int index = 0; index < 2; index++) {
     int cloudX = (int)flappyCloudX[index];
     int cloudY = 18 + index * 12;
@@ -1425,11 +1429,11 @@ void flappyUpdate() {
     int x = (int)flappyPipeX[index];
     int gapTop = flappyGapTop[index];
     int gapBottom = gapTop + flappyGapHeight;
-    display.drawFrame(x + 1, headerHeight, flappyPipeWidth - 2, gapTop - headerHeight - 4);
+    display.drawFrame(x + 1, 0, flappyPipeWidth - 2, gapTop - 4);
     display.drawBox(x, gapTop - 5, flappyPipeWidth, 5);
     display.drawFrame(x + 1, gapBottom + 5, flappyPipeWidth - 2, flappyGroundY - gapBottom - 5);
     display.drawBox(x, gapBottom, flappyPipeWidth, 5);
-    display.drawVLine(x + 4, headerHeight + 1, max(0, gapTop - headerHeight - 6));
+    display.drawVLine(x + 4, 1, max(0, gapTop - 6));
     display.drawVLine(x + 4, gapBottom + 6, max(0, flappyGroundY - gapBottom - 7));
   }
   display.drawHLine(0, flappyGroundY, screenWidth);
@@ -1447,6 +1451,7 @@ void flappyUpdate() {
     display.setFont(u8g2_font_5x7_tr);
     drawCentered(50, "PRESS TO FLAP");
   }
+  drawScore(scoreText);
   display.sendBuffer();
 }
 
@@ -1587,7 +1592,6 @@ void dinoUpdate() {
   char scoreText[20];
   snprintf(scoreText, sizeof(scoreText), "HI %d  %d", dinoBest, (int)(dinoDistance / 10));
   display.clearBuffer();
-  drawHeader("DINO RUN", scoreText);
   int cloudX = (int)dinoCloudX;
   display.drawHLine(cloudX, 24, 14);
   display.drawHLine(cloudX + 3, 22, 8);
@@ -1647,6 +1651,7 @@ void dinoUpdate() {
     display.drawBox(dinoX + 5, dinoTopLeftY + 12, 2, legOne);
     display.drawBox(dinoX + 10, dinoTopLeftY + 12, 2, legTwo);
   }
+  drawScore(scoreText);
   display.sendBuffer();
 }
 
@@ -1708,7 +1713,7 @@ void shooterInit() {
   }
   for (int index = 0; index < starCount; index++) {
     starX[index] = random(screenWidth);
-    starY[index] = random(headerHeight + 1, screenHeight);
+    starY[index] = random(screenHeight);
     starSpeed[index] = 0.5 + random(10) / 6.0;
   }
 }
@@ -1729,7 +1734,7 @@ void shooterUpdate() {
     shipY += stickY / 500.0;
   }
   shipX = constrain(shipX, 4.0f, 80.0f);
-  shipY = constrain(shipY, (float)(headerHeight + 5), 60.0f);
+  shipY = constrain(shipY, 5.0f, 60.0f);
 
   if (buttonPressedEvent) {
     for (int index = 0; index < maxBullets; index++) {
@@ -1757,7 +1762,7 @@ void shooterUpdate() {
       if (!enemyActive[index]) {
         enemyActive[index] = true;
         enemyX[index] = 130;
-        enemyBaseY[index] = random(headerHeight + 8, 58);
+        enemyBaseY[index] = random(8, 58);
         enemyY[index] = enemyBaseY[index];
         enemyPhase[index] = 0;
         enemyType[index] = random(3);
@@ -1833,19 +1838,13 @@ void shooterUpdate() {
     starX[index] -= starSpeed[index];
     if (starX[index] < 0) {
       starX[index] = screenWidth - 1;
-      starY[index] = random(headerHeight + 1, screenHeight);
+      starY[index] = random(screenHeight);
     }
   }
 
   char scoreText[16];
   snprintf(scoreText, sizeof(scoreText), "SC %d", shooterScore);
   display.clearBuffer();
-  drawHeader("STAR FIGHT", scoreText);
-  display.setDrawColor(0);
-  for (int life = 0; life < shooterLives; life++) {
-    display.drawBox(70 + life * 6, 2, 4, 5);
-  }
-  display.setDrawColor(1);
   for (int index = 0; index < starCount; index++) {
     display.drawPixel((int)starX[index], starY[index]);
   }
@@ -1895,6 +1894,13 @@ void shooterUpdate() {
       }
     }
   }
+  display.setDrawColor(0);
+  display.drawBox(0, 0, shooterLives * 6 + 4, 8);
+  display.setDrawColor(1);
+  for (int life = 0; life < shooterLives; life++) {
+    display.drawBox(2 + life * 6, 1, 4, 5);
+  }
+  drawScore(scoreText);
   display.sendBuffer();
 }
 
@@ -1945,7 +1951,6 @@ void reactionUpdate() {
     snprintf(bestText, sizeof(bestText), "BEST %lums", reactionBestMs);
   }
   display.clearBuffer();
-  drawHeader("REACTION", bestText);
   display.setFont(u8g2_font_6x10_tf);
   if (reactionPhase == reactionIdle) {
     drawCentered(34, "PRESS TO START");
@@ -1976,6 +1981,9 @@ void reactionUpdate() {
     drawCentered(36, "TOO EARLY!");
     display.setFont(u8g2_font_5x7_tr);
     drawCentered(58, "PRESS TO RETRY");
+  }
+  if (reactionBestMs > 0) {
+    drawScore(bestText);
   }
   display.sendBuffer();
 }
@@ -2143,18 +2151,18 @@ MenuItem menuItems[] = {
   {"Dice Roller", "TOOLS", 2, diceInit, diceUpdate},
   {"Sketch Pad", "TOOLS", 3, sketchInit, sketchUpdate},
   {"Color Scan", "SENSORS", 4, scannerInit, scannerUpdate},
-  {"Color Match", "SENSORS", 5, matchInit, matchUpdate},
   {"Theremin", "SENSORS", 6, thereminInit, thereminUpdate},
   {"Piano", "SOUND", 7, pianoInit, pianoUpdate},
   {"Metronome", "SOUND", 8, metronomeInit, metronomeUpdate},
+  {"Settings", "SYSTEM", 16, settingsInit, settingsUpdate},
+  {"Color Match", "GAMES", 5, matchInit, matchUpdate},
   {"Snake", "GAMES", 9, snakeInit, snakeUpdate},
   {"Pong", "GAMES", 10, pongInit, pongUpdate},
   {"Breakout", "GAMES", 11, breakoutInit, breakoutUpdate},
   {"Flappy", "GAMES", 12, flappyInit, flappyUpdate},
   {"Dino Run", "GAMES", 13, dinoInit, dinoUpdate},
   {"Star Fight", "GAMES", 14, shooterInit, shooterUpdate},
-  {"Reaction", "GAMES", 15, reactionInit, reactionUpdate},
-  {"Settings", "SYSTEM", 16, settingsInit, settingsUpdate}
+  {"Reaction", "GAMES", 15, reactionInit, reactionUpdate}
 };
 const int menuCount = sizeof(menuItems) / sizeof(menuItems[0]);
 
