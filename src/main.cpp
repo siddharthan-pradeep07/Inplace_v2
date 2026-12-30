@@ -4,6 +4,7 @@
 #include <math.h>
 #include <U8g2lib.h>
 #include <Adafruit_TCS34725.h>
+#include <LittleFS.h>
 
 const int joystickXPin = D0;
 const int joystickYPin = D1;
@@ -2883,6 +2884,1377 @@ void doomUpdate() {
   display.sendBuffer();
 }
 
+const int runnerHorizon = 20;
+const int runnerGround = 58;
+const int runnerLaneWidth = 26;
+const int runnerMaxObstacles = 10;
+const int runnerMaxCoins = 14;
+const int runnerMaxDrawables = runnerMaxObstacles + runnerMaxCoins;
+const float runnerSpawnZ = 18.0f;
+const float runnerDepthFactor = 0.35f;
+const float runnerCornerLength = 4.0f;
+
+enum runnerObstacleKind { runnerKindLow, runnerKindOverhead, runnerKindBlock };
+
+struct RunnerObstacle {
+  float z;
+  int lane;
+  int kind;
+  float length;
+  bool wide;
+  bool hit;
+  bool active;
+};
+
+struct RunnerCoin {
+  float z;
+  int lane;
+  int lift;
+  bool active;
+};
+
+RunnerObstacle runnerObstacles[runnerMaxObstacles];
+RunnerCoin runnerCoins[runnerMaxCoins];
+float runnerDrawZ[runnerMaxDrawables];
+int runnerDrawType[runnerMaxDrawables];
+int runnerDrawIndex[runnerMaxDrawables];
+int runnerMode = 0;
+float runnerPlayerLane = 0;
+int runnerTargetLane = 0;
+float runnerJumpHeight = 0;
+float runnerJumpVelocity = 0;
+unsigned long runnerSlideUntil = 0;
+float runnerDistance = 0;
+float runnerNextRow = 0;
+float runnerStripeOffset = 0;
+float runnerCurve = 0;
+int runnerCoinTotal = 0;
+int runnerBest[2] = {0, 0};
+bool runnerOver = false;
+unsigned long runnerLastTime = 0;
+unsigned long runnerStumbleUntil = 0;
+unsigned long runnerGuardUntil = 0;
+int runnerRunFrame = 0;
+bool runnerCornerActive = false;
+float runnerCornerZ = 0;
+int runnerCornerDirection = 1;
+float runnerSinceCorner = 0;
+int runnerSwingFrames = 0;
+int runnerSwingDirection = 1;
+
+float runnerScale(float z) {
+  return 1.0f / (1.0f + z * runnerDepthFactor);
+}
+
+int runnerScreenY(float scale) {
+  return runnerHorizon + (int)((runnerGround - runnerHorizon) * scale);
+}
+
+int runnerScreenX(float lane, float scale) {
+  return 64 + (int)(runnerCurve * (1.0f - scale) + lane * runnerLaneWidth * scale);
+}
+
+int runnerScore() {
+  return (int)(runnerDistance / 4.0f) + runnerCoinTotal * 10;
+}
+
+void runnerHit(unsigned long now) {
+  if (now < runnerStumbleUntil) {
+    return;
+  }
+  if (now < runnerGuardUntil) {
+    runnerOver = true;
+    if (runnerScore() > runnerBest[runnerMode]) {
+      runnerBest[runnerMode] = runnerScore();
+    }
+    playGameOverTone();
+  } else {
+    runnerStumbleUntil = now + 800;
+    runnerGuardUntil = now + 5000;
+    flashLed(150);
+    beep(160, 40);
+  }
+}
+
+void runnerAddObstacle(int lane, int kind, float length, bool wide) {
+  for (int index = 0; index < runnerMaxObstacles; index++) {
+    if (!runnerObstacles[index].active) {
+      runnerObstacles[index].z = runnerSpawnZ;
+      runnerObstacles[index].lane = lane;
+      runnerObstacles[index].kind = kind;
+      runnerObstacles[index].length = length;
+      runnerObstacles[index].wide = wide;
+      runnerObstacles[index].hit = false;
+      runnerObstacles[index].active = true;
+      return;
+    }
+  }
+}
+
+void runnerAddCoins(int lane, int count, int lift) {
+  int placed = 0;
+  for (int index = 0; index < runnerMaxCoins && placed < count; index++) {
+    if (!runnerCoins[index].active) {
+      runnerCoins[index].z = runnerSpawnZ + placed * 1.1f;
+      runnerCoins[index].lane = lane;
+      runnerCoins[index].lift = lift;
+      runnerCoins[index].active = true;
+      placed++;
+    }
+  }
+}
+
+void runnerAddCoinArc(int lane) {
+  const int lifts[5] = {0, 9, 14, 9, 0};
+  int placed = 0;
+  for (int index = 0; index < runnerMaxCoins && placed < 5; index++) {
+    if (!runnerCoins[index].active) {
+      runnerCoins[index].z = runnerSpawnZ + placed * 0.9f;
+      runnerCoins[index].lane = lane;
+      runnerCoins[index].lift = lifts[placed];
+      runnerCoins[index].active = true;
+      placed++;
+    }
+  }
+}
+
+void runnerSpawnRow() {
+  if (runnerMode == 1 && runnerSinceCorner > 120.0f) {
+    runnerCornerActive = true;
+    runnerCornerZ = runnerSpawnZ;
+    runnerCornerDirection = random(2) ? 1 : -1;
+    runnerNextRow = runnerDistance + 100000.0f;
+    return;
+  }
+
+  int lane = random(3) - 1;
+  int other = ((lane + 2) % 3) - 1;
+  int third = ((lane + 3) % 3) - 1;
+  float extra = 0;
+  int pattern = random(7);
+
+  if (runnerMode == 0) {
+    if (pattern == 0) {
+      runnerAddObstacle(lane, runnerKindLow, 0.4f, false);
+      runnerAddCoins(other, 4, 0);
+    } else if (pattern == 1) {
+      runnerAddObstacle(lane, runnerKindOverhead, 0.4f, false);
+      runnerAddCoins(other, 4, 0);
+    } else if (pattern == 2) {
+      runnerAddObstacle(lane, runnerKindBlock, 3.0f, false);
+      runnerAddCoins(third, 4, 0);
+      extra = 3.0f;
+    } else if (pattern == 3) {
+      runnerAddObstacle(lane, runnerKindLow, 0.4f, false);
+      runnerAddObstacle(other, runnerKindLow, 0.4f, false);
+      runnerAddCoins(third, 3, 0);
+    } else if (pattern == 4) {
+      runnerAddObstacle(lane, runnerKindBlock, 3.0f, false);
+      runnerAddObstacle(other, runnerKindBlock, 3.0f, false);
+      runnerAddCoins(third, 5, 0);
+      extra = 3.0f;
+    } else if (pattern == 5) {
+      runnerAddCoins(lane, 6, 0);
+    } else {
+      runnerAddObstacle(lane, runnerKindLow, 0.4f, false);
+      runnerAddObstacle(other, runnerKindOverhead, 0.4f, false);
+      runnerAddCoins(third, 3, 0);
+    }
+  } else {
+    if (pattern == 0) {
+      runnerAddObstacle(lane, runnerKindLow, 0.4f, false);
+      runnerAddCoins(other, 4, 0);
+    } else if (pattern == 1) {
+      runnerAddObstacle(lane, runnerKindBlock, 1.8f, false);
+      runnerAddCoins(other, 4, 0);
+      extra = 1.8f;
+    } else if (pattern == 2) {
+      runnerAddObstacle(0, runnerKindOverhead, 0.4f, true);
+    } else if (pattern == 3) {
+      runnerAddObstacle(lane, runnerKindBlock, 1.8f, false);
+      runnerAddObstacle(other, runnerKindBlock, 1.8f, false);
+      runnerAddCoins(third, 4, 0);
+      extra = 1.8f;
+    } else if (pattern == 4) {
+      runnerAddObstacle(lane, runnerKindLow, 0.4f, false);
+      runnerAddObstacle(other, runnerKindLow, 0.4f, false);
+    } else if (pattern == 5) {
+      runnerAddCoinArc(lane);
+    } else {
+      runnerAddObstacle(0, runnerKindBlock, 1.6f, true);
+      extra = 1.6f;
+    }
+  }
+  runnerNextRow = runnerDistance + random(55, 85) / 10.0f + extra;
+}
+
+void runnerStart(int mode) {
+  runnerMode = mode;
+  runnerPlayerLane = 0;
+  runnerTargetLane = 0;
+  runnerJumpHeight = 0;
+  runnerJumpVelocity = 0;
+  runnerSlideUntil = 0;
+  runnerDistance = 0;
+  runnerNextRow = 6.0f;
+  runnerStripeOffset = 0;
+  runnerCurve = 0;
+  runnerCoinTotal = 0;
+  runnerOver = false;
+  runnerLastTime = millis();
+  runnerStumbleUntil = 0;
+  runnerGuardUntil = 0;
+  runnerRunFrame = 0;
+  runnerCornerActive = false;
+  runnerSinceCorner = 0;
+  runnerSwingFrames = 0;
+  for (int index = 0; index < runnerMaxObstacles; index++) {
+    runnerObstacles[index].active = false;
+  }
+  for (int index = 0; index < runnerMaxCoins; index++) {
+    runnerCoins[index].active = false;
+  }
+}
+
+void runnerDrawRoadLine(float laneA, float zA, float laneB, float zB) {
+  float scaleA = runnerScale(zA);
+  float scaleB = runnerScale(zB);
+  display.drawLine(runnerScreenX(laneA, scaleA), runnerScreenY(scaleA), runnerScreenX(laneB, scaleB), runnerScreenY(scaleB));
+}
+
+void runnerDrawBackground() {
+  display.drawHLine(0, runnerHorizon, screenWidth);
+  int offset = (int)(runnerCurve * 0.3f);
+  if (runnerMode == 0) {
+    for (int x = -8; x < screenWidth + 8; x += 8) {
+      int height = 3 + ((x + 8) / 8 * 5) % 7;
+      display.drawFrame(x + offset, runnerHorizon - height, 8, height);
+    }
+  } else {
+    for (int x = -16; x < screenWidth + 16; x += 16) {
+      int peak = 6 + ((x + 16) / 16 * 5) % 6;
+      display.drawLine(x + offset, runnerHorizon, x + offset + 8, runnerHorizon - peak);
+      display.drawLine(x + offset + 8, runnerHorizon - peak, x + offset + 16, runnerHorizon);
+    }
+  }
+  display.drawCircle(108, 7, 4);
+}
+
+void runnerDrawRoad() {
+  float leftEnd = 30.0f;
+  float rightEnd = 30.0f;
+  float limit = runnerSpawnZ;
+  if (runnerCornerActive) {
+    limit = runnerCornerZ;
+    if (runnerCornerDirection < 0) {
+      leftEnd = runnerCornerZ;
+      rightEnd = runnerCornerZ + runnerCornerLength;
+    } else {
+      rightEnd = runnerCornerZ;
+      leftEnd = runnerCornerZ + runnerCornerLength;
+    }
+  }
+  runnerDrawRoadLine(-1.5f, leftEnd, -1.5f, -0.6f);
+  runnerDrawRoadLine(1.5f, rightEnd, 1.5f, -0.6f);
+  if (runnerMode == 1) {
+    runnerDrawRoadLine(-1.68f, leftEnd, -1.68f, -0.6f);
+    runnerDrawRoadLine(1.68f, rightEnd, 1.68f, -0.6f);
+  }
+
+  if (runnerCornerActive) {
+    float nearScale = runnerScale(runnerCornerZ);
+    float farScale = runnerScale(runnerCornerZ + runnerCornerLength);
+    int nearY = runnerScreenY(nearScale);
+    int farY = runnerScreenY(farScale);
+    int farLeft = runnerScreenX(-1.5f, farScale);
+    int farRight = runnerScreenX(1.5f, farScale);
+    display.drawHLine(farLeft, farY, farRight - farLeft + 1);
+    if (runnerCornerDirection < 0) {
+      display.drawHLine(0, nearY, runnerScreenX(-1.5f, nearScale));
+      display.drawHLine(0, farY, farLeft);
+    } else {
+      int nearRight = runnerScreenX(1.5f, nearScale);
+      display.drawHLine(nearRight, nearY, screenWidth - nearRight);
+      display.drawHLine(farRight, farY, screenWidth - farRight);
+    }
+  }
+
+  float period = 2.4f;
+  float offset = fmod(runnerStripeOffset, period);
+  for (float z = -offset; z < 18.0f; z += period) {
+    float zStart = max(z, -0.6f);
+    float zEnd = z + 1.0f;
+    if (zEnd <= -0.6f || z > limit) {
+      continue;
+    }
+    runnerDrawRoadLine(-0.5f, zEnd, -0.5f, zStart);
+    runnerDrawRoadLine(0.5f, zEnd, 0.5f, zStart);
+  }
+
+  if (runnerMode == 1) {
+    float tilePeriod = 2.0f;
+    float tileOffset = fmod(runnerStripeOffset, tilePeriod);
+    for (float z = -tileOffset + tilePeriod; z < limit && z < 17.0f; z += tilePeriod) {
+      float scale = runnerScale(z);
+      int y = runnerScreenY(scale);
+      int left = runnerScreenX(-1.5f, scale);
+      int right = runnerScreenX(1.5f, scale);
+      for (int x = left; x < right; x += 3) {
+        display.drawPixel(x, y);
+      }
+    }
+  }
+
+  float postPeriod = 4.0f;
+  float postOffset = fmod(runnerStripeOffset, postPeriod);
+  for (float z = -postOffset + postPeriod; z < 16.0f && z < limit - 0.5f; z += postPeriod) {
+    float scale = runnerScale(z);
+    int y = runnerScreenY(scale);
+    int height = (int)(14 * scale) + 1;
+    for (int side = -1; side <= 1; side += 2) {
+      int x = runnerScreenX(side * 2.05f, scale);
+      display.drawVLine(x, y - height, height);
+      if (runnerMode == 1) {
+        display.drawBox(x - 1, y - height - 1, 3, 2);
+      }
+    }
+  }
+}
+
+void runnerDrawBlock(float lane, float widthLanes, float z, float length, float lift, float height, int style) {
+  float nearZ = max(z, -0.5f);
+  float farZ = z + length;
+  if (farZ < -0.5f) {
+    return;
+  }
+  float nearScale = runnerScale(nearZ);
+  float farScale = runnerScale(farZ);
+  int nearX = runnerScreenX(lane, nearScale);
+  int farX = runnerScreenX(lane, farScale);
+  int nearHalf = (int)(widthLanes * runnerLaneWidth * nearScale / 2);
+  int farHalf = (int)(widthLanes * runnerLaneWidth * farScale / 2);
+  int nearBottom = runnerScreenY(nearScale) - (int)(lift * nearScale);
+  int nearTop = nearBottom - (int)(height * nearScale);
+  int farBottom = runnerScreenY(farScale) - (int)(lift * farScale);
+  int farTop = farBottom - (int)(height * farScale);
+  if (length > 0.5f) {
+    display.drawLine(nearX - nearHalf, nearTop, farX - farHalf, farTop);
+    display.drawLine(nearX + nearHalf, nearTop, farX + farHalf, farTop);
+    display.drawHLine(farX - farHalf, farTop, farHalf * 2 + 1);
+    display.drawVLine(farX - farHalf, farTop, farBottom - farTop + 1);
+    display.drawVLine(farX + farHalf, farTop, farBottom - farTop + 1);
+  }
+  int left = nearX - nearHalf;
+  int width = nearHalf * 2 + 1;
+  int boxHeight = nearBottom - nearTop + 1;
+  display.drawBox(left, nearTop, width, boxHeight);
+  display.setDrawColor(0);
+  if (style == 0 && width > 8 && boxHeight > 8) {
+    display.drawBox(left + 2, nearTop + 2, max(1, width / 2 - 3), max(1, boxHeight / 3));
+    display.drawBox(left + width / 2 + 1, nearTop + 2, max(1, width / 2 - 3), max(1, boxHeight / 3));
+  } else if (style == 1 && width > 5) {
+    for (int x = left; x < left + width; x += 4) {
+      display.drawLine(x, nearBottom, x + 2, nearTop);
+    }
+  }
+  display.setDrawColor(1);
+}
+
+void runnerDrawPit(float lane, float widthLanes, float z, float length) {
+  float nearZ = max(z, -0.5f);
+  float farZ = z + length;
+  if (farZ < -0.5f) {
+    return;
+  }
+  float nearScale = runnerScale(nearZ);
+  float farScale = runnerScale(farZ);
+  int nearY = runnerScreenY(nearScale);
+  int farY = runnerScreenY(farScale);
+  int nearHalf = (int)(widthLanes * runnerLaneWidth * nearScale / 2);
+  int farHalf = (int)(widthLanes * runnerLaneWidth * farScale / 2);
+  int nearX = runnerScreenX(lane, nearScale);
+  int farX = runnerScreenX(lane, farScale);
+  display.setDrawColor(0);
+  for (int y = farY; y <= nearY; y++) {
+    float fraction = nearY == farY ? 1.0f : (float)(y - farY) / (nearY - farY);
+    int center = farX + (int)((nearX - farX) * fraction);
+    int half = farHalf + (int)((nearHalf - farHalf) * fraction);
+    display.drawHLine(center - half, y, half * 2 + 1);
+  }
+  display.setDrawColor(1);
+  display.drawHLine(nearX - nearHalf, nearY, nearHalf * 2 + 1);
+  display.drawHLine(nearX - nearHalf, nearY + 1, nearHalf * 2 + 1);
+  display.drawHLine(farX - farHalf, farY, farHalf * 2 + 1);
+  display.drawLine(nearX - nearHalf, nearY, farX - farHalf, farY);
+  display.drawLine(nearX + nearHalf, nearY, farX + farHalf, farY);
+  for (int y = farY + 2; y < nearY - 1; y += 3) {
+    display.drawPixel(farX, y);
+  }
+}
+
+void runnerDrawOverheadPosts(float lane, float halfLanes, float z) {
+  float scale = runnerScale(max(z, -0.5f));
+  int ground = runnerScreenY(scale);
+  int barBottom = ground - (int)(12 * scale);
+  for (int side = -1; side <= 1; side += 2) {
+    int x = runnerScreenX(lane + side * halfLanes, scale);
+    display.drawVLine(x, barBottom, ground - barBottom + 1);
+  }
+}
+
+void runnerDrawObstacle(const RunnerObstacle &obstacle) {
+  if (obstacle.kind == runnerKindLow) {
+    runnerDrawBlock(obstacle.lane, 0.8f, obstacle.z, 0.0f, 0.0f, 8.0f, 1);
+  } else if (obstacle.kind == runnerKindOverhead) {
+    float halfLanes = obstacle.wide ? 1.45f : 0.45f;
+    runnerDrawOverheadPosts(obstacle.lane, halfLanes, obstacle.z);
+    runnerDrawBlock(obstacle.lane, halfLanes * 2.0f, obstacle.z, 0.0f, 12.0f, 5.0f, 2);
+  } else if (runnerMode == 0) {
+    runnerDrawBlock(obstacle.lane, 0.85f, obstacle.z, obstacle.length, 0.0f, 34.0f, 0);
+  } else {
+    runnerDrawPit(obstacle.lane, obstacle.wide ? 3.0f : 1.0f, obstacle.z, obstacle.length);
+  }
+}
+
+void runnerDrawCoin(const RunnerCoin &coin, unsigned long now) {
+  if (coin.z < -0.5f) {
+    return;
+  }
+  float scale = runnerScale(coin.z);
+  int x = runnerScreenX(coin.lane, scale);
+  int y = runnerScreenY(scale) - (int)((coin.lift + 6) * scale);
+  int radius = 1 + (int)(4 * scale);
+  bool faceOn = ((int)(now / 120) + (int)(coin.z * 2.0f)) % 2 == 0;
+  if (radius <= 1) {
+    display.drawPixel(x, y);
+  } else if (faceOn) {
+    display.drawCircle(x, y, radius);
+    display.drawPixel(x, y);
+  } else {
+    display.drawBox(x - 1, y - radius, 2, radius * 2 + 1);
+  }
+}
+
+void runnerDrawPlayer(unsigned long now) {
+  int x = runnerScreenX(runnerPlayerLane, 1.0f);
+  int footY = runnerGround - (int)runnerJumpHeight;
+  bool sliding = now < runnerSlideUntil;
+  bool airborne = runnerJumpHeight > 0.5f;
+  if (now < runnerStumbleUntil && (now / 60) % 2 == 0) {
+    return;
+  }
+  int swing = ((runnerRunFrame / 3) % 2 == 0) ? 3 : -3;
+  display.setDrawColor(0);
+  display.drawBox(x - 8, footY - 22, 17, 23);
+  display.setDrawColor(1);
+  if (sliding) {
+    display.drawDisc(x + 5, footY - 6, 3);
+    display.drawLine(x - 8, footY - 3, x + 3, footY - 5);
+    display.drawLine(x - 8, footY - 2, x + 3, footY - 4);
+    display.drawLine(x + 1, footY - 5, x + 6, footY - 1);
+    display.drawLine(x - 8, footY - 3, x - 11, footY - 1);
+    return;
+  }
+  display.drawDisc(x, footY - 17, 3);
+  display.drawLine(x, footY - 14, x, footY - 7);
+  display.drawBox(x - 3, footY - 13, 2, 4);
+  if (airborne) {
+    display.drawLine(x, footY - 12, x - 5, footY - 15);
+    display.drawLine(x, footY - 12, x + 5, footY - 15);
+    display.drawLine(x, footY - 7, x - 4, footY - 4);
+    display.drawLine(x - 4, footY - 4, x - 1, footY - 1);
+    display.drawLine(x, footY - 7, x + 4, footY - 4);
+    display.drawLine(x + 4, footY - 4, x + 1, footY - 1);
+  } else {
+    display.drawLine(x, footY - 12, x - 4, footY - 8 + swing);
+    display.drawLine(x, footY - 12, x + 4, footY - 8 - swing);
+    display.drawLine(x, footY - 7, x + swing, footY);
+    display.drawLine(x, footY - 7, x - swing, footY);
+  }
+}
+
+void runnerDrawChaser(unsigned long now) {
+  if (now >= runnerGuardUntil) {
+    return;
+  }
+  int x = 64 + (int)(sin(now / 120.0f) * 4);
+  display.setDrawColor(0);
+  display.drawDisc(x, 66, 13);
+  display.setDrawColor(1);
+  display.drawCircle(x, 66, 12);
+  if (runnerMode == 0) {
+    display.drawDisc(x, 60, 5);
+    display.drawBox(x - 7, 54, 15, 2);
+    display.drawBox(x - 4, 50, 9, 4);
+  } else {
+    display.drawDisc(x, 60, 6);
+    display.setDrawColor(0);
+    display.drawPixel(x - 3, 59);
+    display.drawPixel(x + 3, 59);
+    display.drawHLine(x - 3, 63, 7);
+    display.setDrawColor(1);
+  }
+}
+
+void runnerDrawHud() {
+  char text[16];
+  snprintf(text, sizeof(text), "%d", runnerScore());
+  drawScore(text);
+  snprintf(text, sizeof(text), "%d", runnerCoinTotal);
+  display.setFont(u8g2_font_5x7_tr);
+  int width = display.getStrWidth(text);
+  display.setDrawColor(0);
+  display.drawBox(0, 0, width + 12, 8);
+  display.setDrawColor(1);
+  display.drawCircle(4, 4, 3);
+  display.drawStr(10, 7, text);
+  if (runnerCornerActive && runnerCornerZ < 11.0f && (millis() / 200) % 2 == 0) {
+    display.setDrawColor(0);
+    display.drawBox(30, 10, 68, 9);
+    display.setDrawColor(1);
+    drawCentered(17, runnerCornerDirection < 0 ? "<< TURN LEFT" : "TURN RIGHT >>");
+  }
+}
+
+void runnerRender(unsigned long now) {
+  display.clearBuffer();
+  runnerDrawBackground();
+  runnerDrawRoad();
+
+  int count = 0;
+  for (int index = 0; index < runnerMaxObstacles; index++) {
+    if (runnerObstacles[index].active) {
+      runnerDrawZ[count] = runnerObstacles[index].z;
+      runnerDrawType[count] = 0;
+      runnerDrawIndex[count] = index;
+      count++;
+    }
+  }
+  for (int index = 0; index < runnerMaxCoins; index++) {
+    if (runnerCoins[index].active) {
+      runnerDrawZ[count] = runnerCoins[index].z;
+      runnerDrawType[count] = 1;
+      runnerDrawIndex[count] = index;
+      count++;
+    }
+  }
+  for (int first = 1; first < count; first++) {
+    float z = runnerDrawZ[first];
+    int type = runnerDrawType[first];
+    int index = runnerDrawIndex[first];
+    int second = first - 1;
+    while (second >= 0 && runnerDrawZ[second] < z) {
+      runnerDrawZ[second + 1] = runnerDrawZ[second];
+      runnerDrawType[second + 1] = runnerDrawType[second];
+      runnerDrawIndex[second + 1] = runnerDrawIndex[second];
+      second--;
+    }
+    runnerDrawZ[second + 1] = z;
+    runnerDrawType[second + 1] = type;
+    runnerDrawIndex[second + 1] = index;
+  }
+
+  bool playerDrawn = false;
+  for (int item = 0; item < count; item++) {
+    if (!playerDrawn && runnerDrawZ[item] <= 0.2f) {
+      runnerDrawPlayer(now);
+      playerDrawn = true;
+    }
+    if (runnerDrawType[item] == 0) {
+      runnerDrawObstacle(runnerObstacles[runnerDrawIndex[item]]);
+    } else {
+      runnerDrawCoin(runnerCoins[runnerDrawIndex[item]], now);
+    }
+  }
+  if (!playerDrawn) {
+    runnerDrawPlayer(now);
+  }
+  runnerDrawChaser(now);
+  runnerDrawHud();
+  display.sendBuffer();
+}
+
+void runnerUpdate() {
+  const char* title = runnerMode == 0 ? "SUBWAY RUN" : "TEMPLE RUN";
+  if (runnerOver) {
+    drawGameOver(title, runnerScore(), runnerBest[runnerMode]);
+    if (buttonPressedEvent) {
+      runnerStart(runnerMode);
+    }
+    return;
+  }
+
+  unsigned long now = millis();
+  float deltaTime = constrain((now - runnerLastTime) / 1000.0f, 0.0f, 0.06f);
+  runnerLastTime = now;
+  float speed = (runnerMode == 0 ? 5.5f : 5.0f) + min(runnerDistance / 300.0f, 5.5f);
+  if (now < runnerStumbleUntil) {
+    speed *= 0.6f;
+  }
+  float travel = speed * deltaTime;
+  runnerDistance += travel;
+  runnerStripeOffset += travel;
+  runnerSinceCorner += travel;
+  runnerRunFrame++;
+
+  bool cornerWindow = runnerCornerActive && runnerCornerZ < 4.5f;
+  if (stickEventX != 0) {
+    if (cornerWindow) {
+      if (stickEventX == runnerCornerDirection) {
+        runnerCornerActive = false;
+        runnerSinceCorner = 0;
+        runnerSwingFrames = 16;
+        runnerSwingDirection = stickEventX;
+        runnerNextRow = runnerDistance + 5.0f;
+        runnerCoinTotal += 2;
+        beep(1400, 25);
+      } else {
+        runnerHit(now);
+      }
+    } else {
+      runnerTargetLane = constrain(runnerTargetLane + stickEventX, -1, 1);
+    }
+  }
+  bool jumpRequest = buttonPressedEvent || stickEventY < 0;
+  bool grounded = runnerJumpHeight <= 0.1f && runnerJumpVelocity <= 0.0f;
+  if (jumpRequest && grounded) {
+    runnerJumpVelocity = 72.0f;
+    beep(900, 6);
+  }
+  if (stickEventY > 0) {
+    if (grounded) {
+      runnerSlideUntil = now + 600;
+    } else {
+      runnerJumpVelocity = -160.0f;
+    }
+  }
+  if (runnerJumpHeight > 0 || runnerJumpVelocity > 0) {
+    runnerJumpHeight += runnerJumpVelocity * deltaTime;
+    runnerJumpVelocity -= 230.0f * deltaTime;
+    if (runnerJumpHeight <= 0) {
+      runnerJumpHeight = 0;
+      runnerJumpVelocity = 0;
+    }
+  }
+  runnerPlayerLane += (runnerTargetLane - runnerPlayerLane) * 0.35f;
+
+  float sway = runnerMode == 1 ? sin(runnerDistance * 0.05f) * 6.0f : 0.0f;
+  float swing = 0;
+  if (runnerSwingFrames > 0) {
+    swing = -runnerSwingDirection * 44.0f * runnerSwingFrames / 16.0f;
+    runnerSwingFrames--;
+  }
+  runnerCurve = sway + swing;
+
+  bool sliding = now < runnerSlideUntil;
+  for (int index = 0; index < runnerMaxObstacles; index++) {
+    RunnerObstacle &obstacle = runnerObstacles[index];
+    if (!obstacle.active) {
+      continue;
+    }
+    obstacle.z -= travel;
+    if (obstacle.z + obstacle.length < -1.0f) {
+      obstacle.active = false;
+      continue;
+    }
+    bool zOverlap = obstacle.z <= 0.3f && obstacle.z + obstacle.length >= -0.1f;
+    bool laneOverlap = obstacle.wide || fabs(runnerPlayerLane - obstacle.lane) < 0.62f;
+    if (obstacle.hit || !zOverlap || !laneOverlap) {
+      continue;
+    }
+    bool collide = false;
+    if (obstacle.kind == runnerKindLow) {
+      collide = runnerJumpHeight < 8.0f;
+    } else if (obstacle.kind == runnerKindOverhead) {
+      collide = !sliding;
+    } else if (runnerMode == 0) {
+      collide = runnerJumpHeight < 36.0f;
+    } else {
+      collide = runnerJumpHeight < 3.0f;
+    }
+    if (collide) {
+      obstacle.hit = true;
+      runnerHit(now);
+    }
+  }
+  for (int index = 0; index < runnerMaxCoins; index++) {
+    RunnerCoin &coin = runnerCoins[index];
+    if (!coin.active) {
+      continue;
+    }
+    coin.z -= travel;
+    if (coin.z < -1.0f) {
+      coin.active = false;
+      continue;
+    }
+    bool reachable = coin.lift <= 8 || runnerJumpHeight > 4.0f;
+    if (coin.z > -0.45f && coin.z < 0.45f && fabs(runnerPlayerLane - coin.lane) < 0.62f && reachable) {
+      coin.active = false;
+      runnerCoinTotal++;
+      beep(1800, 5);
+    }
+  }
+
+  if (runnerCornerActive) {
+    runnerCornerZ -= travel;
+    if (runnerCornerZ < -0.3f) {
+      runnerCornerActive = false;
+      runnerSinceCorner = 0;
+      runnerNextRow = runnerDistance + 6.0f;
+      runnerHit(now);
+    }
+  } else if (runnerDistance >= runnerNextRow) {
+    runnerSpawnRow();
+  }
+
+  if (runnerOver) {
+    return;
+  }
+  runnerRender(now);
+}
+
+void subwayInit() {
+  runnerStart(0);
+}
+
+void subwayUpdate() {
+  runnerUpdate();
+}
+
+void templeInit() {
+  runnerStart(1);
+}
+
+void templeUpdate() {
+  runnerUpdate();
+}
+
+const int tetrisColumns = 10;
+const int tetrisRows = 20;
+const int tetrisCell = 3;
+const int tetrisLeft = 49;
+const int tetrisTop = 2;
+const int8_t tetrisShapes[7][4][2] = {
+  {{-1, 0}, {0, 0}, {1, 0}, {2, 0}},
+  {{0, 0}, {1, 0}, {0, 1}, {1, 1}},
+  {{-1, 0}, {0, 0}, {1, 0}, {0, 1}},
+  {{0, 0}, {1, 0}, {-1, 1}, {0, 1}},
+  {{-1, 0}, {0, 0}, {0, 1}, {1, 1}},
+  {{-1, 0}, {0, 0}, {1, 0}, {-1, 1}},
+  {{-1, 0}, {0, 0}, {1, 0}, {1, 1}}
+};
+const int tetrisLineScores[5] = {0, 40, 100, 300, 1200};
+
+bool tetrisBoard[tetrisRows][tetrisColumns];
+int tetrisPiece = 0;
+int tetrisRotation = 0;
+int tetrisPieceX = 4;
+int tetrisPieceY = 0;
+int tetrisNextPiece = 0;
+int tetrisScore = 0;
+int tetrisLines = 0;
+int tetrisLevel = 0;
+int tetrisBest = 0;
+bool tetrisOver = false;
+unsigned long tetrisLastDrop = 0;
+
+void tetrisCellOffset(int piece, int rotation, int index, int &offsetX, int &offsetY) {
+  int x = tetrisShapes[piece][index][0];
+  int y = tetrisShapes[piece][index][1];
+  int turns = (piece == 1) ? 0 : rotation;
+  for (int turn = 0; turn < turns; turn++) {
+    int newX = -y;
+    int newY = x;
+    x = newX;
+    y = newY;
+  }
+  offsetX = x;
+  offsetY = y;
+}
+
+bool tetrisFits(int piece, int rotation, int pieceX, int pieceY) {
+  for (int index = 0; index < 4; index++) {
+    int offsetX;
+    int offsetY;
+    tetrisCellOffset(piece, rotation, index, offsetX, offsetY);
+    int cellX = pieceX + offsetX;
+    int cellY = pieceY + offsetY;
+    if (cellX < 0 || cellX >= tetrisColumns || cellY >= tetrisRows) {
+      return false;
+    }
+    if (cellY >= 0 && tetrisBoard[cellY][cellX]) {
+      return false;
+    }
+  }
+  return true;
+}
+
+void tetrisSpawn() {
+  tetrisPiece = tetrisNextPiece;
+  tetrisNextPiece = random(7);
+  tetrisRotation = 0;
+  tetrisPieceX = 4;
+  tetrisPieceY = 0;
+  if (!tetrisFits(tetrisPiece, tetrisRotation, tetrisPieceX, tetrisPieceY)) {
+    tetrisOver = true;
+    if (tetrisScore > tetrisBest) {
+      tetrisBest = tetrisScore;
+    }
+    playGameOverTone();
+  }
+}
+
+void tetrisInit() {
+  memset(tetrisBoard, 0, sizeof(tetrisBoard));
+  tetrisScore = 0;
+  tetrisLines = 0;
+  tetrisLevel = 0;
+  tetrisOver = false;
+  tetrisNextPiece = random(7);
+  tetrisLastDrop = millis();
+  tetrisSpawn();
+}
+
+void tetrisLock() {
+  for (int index = 0; index < 4; index++) {
+    int offsetX;
+    int offsetY;
+    tetrisCellOffset(tetrisPiece, tetrisRotation, index, offsetX, offsetY);
+    int cellX = tetrisPieceX + offsetX;
+    int cellY = tetrisPieceY + offsetY;
+    if (cellY >= 0) {
+      tetrisBoard[cellY][cellX] = true;
+    }
+  }
+  int cleared = 0;
+  for (int row = tetrisRows - 1; row >= 0; row--) {
+    bool full = true;
+    for (int column = 0; column < tetrisColumns; column++) {
+      if (!tetrisBoard[row][column]) {
+        full = false;
+        break;
+      }
+    }
+    if (full) {
+      for (int above = row; above > 0; above--) {
+        for (int column = 0; column < tetrisColumns; column++) {
+          tetrisBoard[above][column] = tetrisBoard[above - 1][column];
+        }
+      }
+      for (int column = 0; column < tetrisColumns; column++) {
+        tetrisBoard[0][column] = false;
+      }
+      cleared++;
+      row++;
+    }
+  }
+  if (cleared > 0) {
+    tetrisScore += tetrisLineScores[cleared] * (tetrisLevel + 1);
+    tetrisLines += cleared;
+    tetrisLevel = tetrisLines / 10;
+    flashLed(120);
+    beep(900 + cleared * 250, 45);
+  } else {
+    beep(300, 12);
+  }
+  tetrisSpawn();
+}
+
+void tetrisDrawPiece(int piece, int rotation, int originX, int originY, int cell, bool filled) {
+  for (int index = 0; index < 4; index++) {
+    int offsetX;
+    int offsetY;
+    tetrisCellOffset(piece, rotation, index, offsetX, offsetY);
+    int x = originX + offsetX * cell;
+    int y = originY + offsetY * cell;
+    if (filled) {
+      display.drawBox(x, y, cell, cell);
+    } else {
+      display.drawFrame(x, y, cell, cell);
+    }
+  }
+}
+
+void tetrisUpdate() {
+  if (tetrisOver) {
+    drawGameOver("TETRIS", tetrisScore, tetrisBest);
+    if (buttonPressedEvent) {
+      tetrisInit();
+    }
+    return;
+  }
+
+  unsigned long now = millis();
+  if (stickEventX != 0 && tetrisFits(tetrisPiece, tetrisRotation, tetrisPieceX + stickEventX, tetrisPieceY)) {
+    tetrisPieceX += stickEventX;
+  }
+  if (buttonPressedEvent) {
+    int newRotation = (tetrisRotation + 1) % 4;
+    const int kicks[5] = {0, -1, 1, -2, 2};
+    for (int attempt = 0; attempt < 5; attempt++) {
+      if (tetrisFits(tetrisPiece, newRotation, tetrisPieceX + kicks[attempt], tetrisPieceY)) {
+        tetrisRotation = newRotation;
+        tetrisPieceX += kicks[attempt];
+        beep(1200, 5);
+        break;
+      }
+    }
+  }
+  if (stickEventY < 0) {
+    while (tetrisFits(tetrisPiece, tetrisRotation, tetrisPieceX, tetrisPieceY + 1)) {
+      tetrisPieceY++;
+    }
+    tetrisLock();
+    tetrisLastDrop = now;
+  }
+  int interval = stickDown() ? 45 : max(80, 600 - tetrisLevel * 55);
+  if (!tetrisOver && now - tetrisLastDrop >= (unsigned long)interval) {
+    tetrisLastDrop = now;
+    if (tetrisFits(tetrisPiece, tetrisRotation, tetrisPieceX, tetrisPieceY + 1)) {
+      tetrisPieceY++;
+    } else {
+      tetrisLock();
+    }
+  }
+
+  display.clearBuffer();
+  display.drawFrame(tetrisLeft - 2, 0, tetrisColumns * tetrisCell + 4, tetrisRows * tetrisCell + 4);
+  for (int row = 0; row < tetrisRows; row++) {
+    for (int column = 0; column < tetrisColumns; column++) {
+      if (tetrisBoard[row][column]) {
+        display.drawFrame(tetrisLeft + column * tetrisCell, tetrisTop + row * tetrisCell, tetrisCell, tetrisCell);
+      }
+    }
+  }
+  if (!tetrisOver) {
+    int ghostY = tetrisPieceY;
+    while (tetrisFits(tetrisPiece, tetrisRotation, tetrisPieceX, ghostY + 1)) {
+      ghostY++;
+    }
+    for (int index = 0; index < 4; index++) {
+      int offsetX;
+      int offsetY;
+      tetrisCellOffset(tetrisPiece, tetrisRotation, index, offsetX, offsetY);
+      display.drawPixel(tetrisLeft + (tetrisPieceX + offsetX) * tetrisCell + 1, tetrisTop + (ghostY + offsetY) * tetrisCell + 1);
+    }
+    tetrisDrawPiece(tetrisPiece, tetrisRotation, tetrisLeft + tetrisPieceX * tetrisCell, tetrisTop + tetrisPieceY * tetrisCell, tetrisCell, true);
+  }
+
+  display.setFont(u8g2_font_5x7_tr);
+  display.drawStr(2, 8, "SCORE");
+  drawText(2, 17, "%d", tetrisScore);
+  display.drawStr(2, 31, "LINES");
+  drawText(2, 40, "%d", tetrisLines);
+  display.drawStr(2, 54, "LEVEL");
+  drawText(2, 63, "%d", tetrisLevel + 1);
+  display.drawStr(92, 8, "NEXT");
+  display.drawFrame(90, 11, 36, 24);
+  tetrisDrawPiece(tetrisNextPiece, 0, 104, 20, 4, true);
+  display.drawStr(92, 54, "BEST");
+  drawText(92, 63, "%d", tetrisBest);
+  display.sendBuffer();
+}
+
+struct MusicNote {
+  uint16_t frequency;
+  uint16_t durationMs;
+  uint8_t flags;
+};
+
+const uint8_t musicFlagLed = 1;
+const uint8_t musicFlagBeat = 2;
+
+const MusicNote* volatile musicNotes = nullptr;
+volatile int musicNoteCount = 0;
+volatile int musicNoteIndex = 0;
+volatile bool musicRunning = false;
+volatile bool musicLoop = false;
+volatile bool musicFinished = false;
+volatile bool musicIdle = true;
+volatile unsigned long musicBeatCount = 0;
+TaskHandle_t musicTaskHandle = nullptr;
+
+void musicTaskFunction(void* parameter) {
+  unsigned long nextTime = 0;
+  bool toneOn = false;
+  for (;;) {
+    if (!musicRunning || musicNotes == nullptr) {
+      if (toneOn) {
+        noTone(speakerPin);
+        toneOn = false;
+      }
+      musicIdle = true;
+      nextTime = 0;
+      delay(5);
+      continue;
+    }
+    musicIdle = false;
+    if (musicNoteIndex >= musicNoteCount) {
+      if (musicLoop) {
+        musicNoteIndex = 0;
+      } else {
+        musicRunning = false;
+        musicFinished = true;
+        continue;
+      }
+    }
+    MusicNote note = musicNotes[musicNoteIndex];
+    musicNoteIndex = musicNoteIndex + 1;
+    unsigned long now = millis();
+    if (nextTime == 0 || nextTime + 200 < now) {
+      nextTime = now;
+    }
+    if (note.frequency > 0 && soundEnabled) {
+      tone(speakerPin, note.frequency);
+      toneOn = true;
+    } else if (toneOn) {
+      noTone(speakerPin);
+      toneOn = false;
+    }
+    digitalWrite(ledPin, (note.flags & musicFlagLed) ? HIGH : LOW);
+    if (note.flags & musicFlagBeat) {
+      musicBeatCount = musicBeatCount + 1;
+    }
+    nextTime += note.durationMs;
+    while (millis() < nextTime && musicRunning) {
+      delay(1);
+    }
+  }
+}
+
+void musicStart(const MusicNote* notes, int count, bool loopPlayback) {
+  musicRunning = false;
+  unsigned long waitStart = millis();
+  while (!musicIdle && millis() - waitStart < 100) {
+    delay(1);
+  }
+  musicNotes = notes;
+  musicNoteCount = count;
+  musicNoteIndex = 0;
+  musicLoop = loopPlayback;
+  musicFinished = false;
+  musicBeatCount = 0;
+  musicIdle = false;
+  musicRunning = true;
+}
+
+void musicStop() {
+  musicRunning = false;
+  unsigned long waitStart = millis();
+  while (!musicIdle && millis() - waitStart < 100) {
+    delay(1);
+  }
+  digitalWrite(ledPin, LOW);
+}
+
+const int discoBars = 8;
+const int discoStepsPerBar = 16;
+const int discoStepMs = 125;
+const int discoNoteCount = discoBars * discoStepsPerBar * 2;
+const uint8_t discoBassRoots[4] = {45, 41, 48, 43};
+const uint8_t discoLead[4][discoStepsPerBar] = {
+  {69, 0, 72, 0, 76, 0, 72, 0, 69, 0, 72, 76, 79, 0, 76, 0},
+  {65, 0, 69, 0, 72, 0, 69, 0, 65, 0, 69, 72, 77, 0, 72, 0},
+  {67, 0, 72, 0, 76, 0, 72, 0, 67, 0, 72, 76, 79, 0, 76, 0},
+  {67, 0, 71, 0, 74, 0, 71, 0, 67, 0, 71, 74, 79, 0, 74, 71}
+};
+MusicNote discoNotes[discoNoteCount];
+unsigned long discoLastBeatCount = 0;
+unsigned long discoBeatTime = 0;
+bool discoPaused = false;
+
+uint16_t midiToFrequency(int midiNote) {
+  return (uint16_t)(440.0f * pow(2.0f, (midiNote - 69) / 12.0f));
+}
+
+void discoBuildMusic() {
+  int index = 0;
+  const int soundMs = discoStepMs * 8 / 10;
+  for (int bar = 0; bar < discoBars; bar++) {
+    int chord = bar % 4;
+    for (int step = 0; step < discoStepsPerBar; step++) {
+      int lead = discoLead[chord][step];
+      int midiNote;
+      if (lead != 0) {
+        midiNote = lead + (bar >= 4 ? 12 : 0);
+      } else {
+        midiNote = discoBassRoots[chord] + (((step / 2) % 2 == 0) ? 0 : 12);
+      }
+      uint8_t flags = 0;
+      if (step % 2 == 0) {
+        flags |= musicFlagLed;
+      }
+      if (step % 4 == 0) {
+        flags |= musicFlagBeat;
+      }
+      discoNotes[index].frequency = midiToFrequency(midiNote);
+      discoNotes[index].durationMs = soundMs;
+      discoNotes[index].flags = flags;
+      index++;
+      discoNotes[index].frequency = 0;
+      discoNotes[index].durationMs = discoStepMs - soundMs;
+      discoNotes[index].flags = flags;
+      index++;
+    }
+  }
+}
+
+void discoInit() {
+  discoBuildMusic();
+  discoPaused = false;
+  discoLastBeatCount = 0;
+  discoBeatTime = millis();
+  musicStart(discoNotes, discoNoteCount, true);
+}
+
+void discoDrawBall(int centerX, int centerY, int radius, float rotation) {
+  display.drawVLine(centerX, 0, centerY - radius);
+  display.drawCircle(centerX, centerY, radius);
+  for (int line = -2; line <= 2; line++) {
+    int offset = line * radius / 3;
+    int half = (int)sqrt((float)(radius * radius - offset * offset));
+    display.drawHLine(centerX - half, centerY + offset, half * 2 + 1);
+  }
+  for (int meridian = 0; meridian < 6; meridian++) {
+    float angle = rotation + meridian * PI / 6.0f;
+    int offset = (int)(sin(angle) * radius);
+    int half = (int)sqrt((float)(radius * radius - offset * offset));
+    display.drawVLine(centerX + offset, centerY - half, half * 2 + 1);
+  }
+}
+
+void discoUpdate() {
+  unsigned long now = millis();
+  if (buttonPressedEvent) {
+    discoPaused = !discoPaused;
+    if (discoPaused) {
+      musicStop();
+    } else {
+      musicStart(discoNotes, discoNoteCount, true);
+    }
+  }
+  unsigned long beatCount = musicBeatCount;
+  if (beatCount != discoLastBeatCount) {
+    discoLastBeatCount = beatCount;
+    discoBeatTime = now;
+  }
+  float pulse = 1.0f - constrain((now - discoBeatTime) / 300.0f, 0.0f, 1.0f);
+  float rotation = now / 600.0f;
+
+  display.clearBuffer();
+  int radius = 11 + (int)(pulse * 2);
+  for (int ray = 0; ray < 7; ray++) {
+    float angle = rotation * 0.7f + ray * TWO_PI / 7.0f;
+    for (int segment = 14; segment < 80; segment += 6) {
+      int x0 = 64 + (int)(cos(angle) * segment);
+      int y0 = 24 + (int)(sin(angle) * segment * 0.8f);
+      int x1 = 64 + (int)(cos(angle) * (segment + 3));
+      int y1 = 24 + (int)(sin(angle) * (segment + 3) * 0.8f);
+      display.drawLine(x0, y0, x1, y1);
+    }
+  }
+  display.setDrawColor(0);
+  display.drawDisc(64, 24, radius + 2);
+  display.setDrawColor(1);
+  discoDrawBall(64, 24, radius, rotation);
+
+  for (int sparkle = 0; sparkle < 5; sparkle++) {
+    int x = 36 + (int)((beatCount * 37 + sparkle * 53) % 56);
+    int y = 4 + (int)((beatCount * 29 + sparkle * 41) % 38);
+    if (abs(x - 64) > radius + 2 || abs(y - 24) > radius + 2) {
+      display.drawHLine(x - 2, y, 5);
+      display.drawVLine(x, y - 2, 5);
+    }
+  }
+
+  for (int side = 0; side < 2; side++) {
+    for (int bar = 0; bar < 6; bar++) {
+      int height = discoPaused ? 2 : 4 + (int)((sin(now / 110.0f + bar * 1.3f + side * 2.0f) + 1.0f) * (6.0f + pulse * 8.0f));
+      int x = side == 0 ? 3 + bar * 5 : 95 + bar * 5;
+      display.drawBox(x, 46 - height, 4, height);
+    }
+  }
+
+  for (int column = 0; column < 8; column++) {
+    for (int row = 0; row < 2; row++) {
+      int x = column * 16;
+      int y = 48 + row * 8;
+      bool lit = ((column + row + (int)beatCount) % 2) == 0;
+      if (lit && !discoPaused) {
+        display.drawBox(x + 1, y + 1, 14, 6);
+      } else {
+        display.drawFrame(x + 1, y + 1, 14, 6);
+      }
+    }
+  }
+  display.setFont(u8g2_font_5x7_tr);
+  if (discoPaused) {
+    display.setDrawColor(0);
+    display.drawBox(40, 28, 48, 10);
+    display.setDrawColor(1);
+    drawCentered(36, "PAUSED");
+  } else if (beatCount % 2 == 0) {
+    display.drawStr(2, 8, "DISCO");
+  }
+  display.sendBuffer();
+}
+
+const char* rickClipVideoPath = "/clip.vid";
+const char* rickClipSoundPath = "/clip.snd";
+const int rickFrameBytes = 1024;
+File rickVideo;
+MusicNote* rickNotes = nullptr;
+int rickNoteCount = 0;
+int rickFps = 10;
+int rickFrameCount = 0;
+int rickFrameShown = -1;
+bool rickReady = false;
+bool rickFinished = false;
+unsigned long rickStart = 0;
+
+void rickCleanup() {
+  if (rickVideo) {
+    rickVideo.close();
+  }
+  if (rickNotes != nullptr) {
+    free(rickNotes);
+    rickNotes = nullptr;
+  }
+  rickNoteCount = 0;
+  rickReady = false;
+}
+
+bool rickLoadClip() {
+  if (!LittleFS.begin(false)) {
+    return false;
+  }
+  rickVideo = LittleFS.open(rickClipVideoPath, "r");
+  if (!rickVideo) {
+    return false;
+  }
+  uint8_t header[8];
+  if (rickVideo.read(header, 8) != 8 || memcmp(header, "V1B1", 4) != 0) {
+    rickVideo.close();
+    return false;
+  }
+  rickFps = header[4] | (header[5] << 8);
+  rickFrameCount = header[6] | (header[7] << 8);
+  if (rickFps <= 0 || rickFrameCount <= 0) {
+    rickVideo.close();
+    return false;
+  }
+
+  File sound = LittleFS.open(rickClipSoundPath, "r");
+  if (sound) {
+    uint8_t soundHeader[6];
+    if (sound.read(soundHeader, 6) == 6 && memcmp(soundHeader, "SND1", 4) == 0) {
+      int count = soundHeader[4] | (soundHeader[5] << 8);
+      rickNotes = (MusicNote*)malloc(sizeof(MusicNote) * count);
+      if (rickNotes != nullptr) {
+        int loaded = 0;
+        uint8_t chunk[4];
+        while (loaded < count && sound.read(chunk, 4) == 4) {
+          rickNotes[loaded].frequency = chunk[0] | (chunk[1] << 8);
+          rickNotes[loaded].durationMs = chunk[2] | (chunk[3] << 8);
+          rickNotes[loaded].flags = 0;
+          loaded++;
+        }
+        rickNoteCount = loaded;
+      }
+    }
+    sound.close();
+  }
+  return true;
+}
+
+void rickStartPlayback() {
+  rickFinished = false;
+  rickFrameShown = -1;
+  rickStart = millis();
+  if (rickNotes != nullptr && rickNoteCount > 0) {
+    musicStart(rickNotes, rickNoteCount, false);
+  }
+}
+
+void rickInit() {
+  rickCleanup();
+  rickReady = rickLoadClip();
+  if (rickReady) {
+    rickStartPlayback();
+  }
+}
+
+void rickDrawDancer(int centerX, unsigned long now) {
+  float phase = now / 140.0f;
+  int armOne = (int)(sin(phase) * 7);
+  int armTwo = (int)(sin(phase + PI) * 7);
+  int legOne = (int)(sin(phase * 0.5f) * 5);
+  int bounce = (int)(fabs(sin(phase)) * 2);
+  display.drawDisc(centerX, 18 - bounce, 4);
+  display.drawLine(centerX, 22 - bounce, centerX, 38 - bounce);
+  display.drawLine(centerX, 26 - bounce, centerX - 8, 26 - bounce + armOne);
+  display.drawLine(centerX, 26 - bounce, centerX + 8, 26 - bounce + armTwo);
+  display.drawLine(centerX, 38 - bounce, centerX - 5 + legOne, 52);
+  display.drawLine(centerX, 38 - bounce, centerX + 5 + legOne, 52);
+  display.drawHLine(centerX - 14, 53, 29);
+}
+
+void rickDrawInstructions(unsigned long now) {
+  display.clearBuffer();
+  display.setFont(u8g2_font_5x7_tr);
+  display.drawStr(4, 10, "VIDEO PLAYER");
+  display.drawStr(4, 24, "NO CLIP FOUND");
+  display.setFont(u8g2_font_4x6_tr);
+  display.drawStr(4, 36, "ADD data/clip.vid");
+  display.drawStr(4, 44, "AND data/clip.snd");
+  display.drawStr(4, 52, "THEN RUN UPLOADFS");
+  display.drawStr(4, 61, "SEE tools/README.md");
+  rickDrawDancer(102, now);
+  display.sendBuffer();
+}
+
+void rickUpdate() {
+  unsigned long now = millis();
+  if (!rickReady) {
+    rickDrawInstructions(now);
+    return;
+  }
+  if (rickFinished && buttonPressedEvent) {
+    rickStartPlayback();
+  }
+  unsigned long elapsed = now - rickStart;
+  int frame = (int)((unsigned long long)elapsed * rickFps / 1000ULL);
+  if (frame >= rickFrameCount) {
+    frame = rickFrameCount - 1;
+    if (!rickFinished) {
+      rickFinished = true;
+      rickFrameShown = -1;
+      musicStop();
+    }
+  }
+  if (frame == rickFrameShown && !rickFinished) {
+    return;
+  }
+  if (rickFinished && rickFrameShown == frame) {
+    return;
+  }
+  uint8_t* buffer = display.getBufferPtr();
+  rickVideo.seek(8 + (size_t)frame * rickFrameBytes);
+  if (rickVideo.read(buffer, rickFrameBytes) != rickFrameBytes) {
+    rickFinished = true;
+  }
+  rickFrameShown = frame;
+  if (rickFinished) {
+    display.setFont(u8g2_font_5x7_tr);
+    display.setDrawColor(0);
+    display.drawBox(20, 26, 88, 12);
+    display.setDrawColor(1);
+    display.drawFrame(20, 26, 88, 12);
+    drawCentered(35, "PRESS TO REPLAY");
+  }
+  display.sendBuffer();
+}
+
 typedef void (*AppFunction)();
 
 struct MenuItem {
@@ -2902,8 +4274,13 @@ MenuItem menuItems[] = {
   {"Theremin", "SENSORS", 6, thereminInit, thereminUpdate},
   {"Piano", "SOUND", 7, pianoInit, pianoUpdate},
   {"Metronome", "SOUND", 8, metronomeInit, metronomeUpdate},
+  {"Disco", "SOUND", 21, discoInit, discoUpdate},
+  {"Rick Roll", "VIDEO", 22, rickInit, rickUpdate},
   {"Settings", "SYSTEM", 16, settingsInit, settingsUpdate},
   {"Doom", "GAMES", 17, doomInit, doomUpdate},
+  {"Subway Run", "GAMES", 18, subwayInit, subwayUpdate},
+  {"Temple Run", "GAMES", 19, templeInit, templeUpdate},
+  {"Tetris", "GAMES", 20, tetrisInit, tetrisUpdate},
   {"Color Match", "GAMES", 5, matchInit, matchUpdate},
   {"Snake", "GAMES", 9, snakeInit, snakeUpdate},
   {"Pong", "GAMES", 10, pongInit, pongUpdate},
@@ -3020,6 +4397,38 @@ void drawIcon(int iconId, int x, int y) {
       display.drawHLine(x + 4, y + 8, 4);
       display.setDrawColor(1);
       break;
+    case 18:
+      display.drawFrame(x + 1, y + 1, 10, 9);
+      display.drawHLine(x + 1, y + 4, 10);
+      display.drawPixel(x + 4, y + 7);
+      display.drawPixel(x + 7, y + 7);
+      display.drawBox(x + 2, y + 10, 2, 2);
+      display.drawBox(x + 8, y + 10, 2, 2);
+      break;
+    case 19:
+      display.drawBox(x, y + 9, 12, 3);
+      display.drawBox(x + 2, y + 6, 8, 3);
+      display.drawBox(x + 4, y + 3, 4, 3);
+      display.drawBox(x + 5, y, 2, 3);
+      break;
+    case 20:
+      display.drawBox(x + 4, y, 4, 4);
+      display.drawBox(x, y + 4, 12, 4);
+      display.drawBox(x, y + 8, 4, 4);
+      display.drawBox(x + 8, y + 8, 4, 4);
+      break;
+    case 21:
+      display.drawVLine(x + 6, y, 2);
+      display.drawCircle(x + 6, y + 7, 5);
+      display.drawHLine(x + 1, y + 7, 11);
+      display.drawVLine(x + 6, y + 2, 10);
+      display.drawVLine(x + 3, y + 4, 6);
+      display.drawVLine(x + 9, y + 4, 6);
+      break;
+    case 22:
+      display.drawFrame(x, y + 1, 12, 10);
+      display.drawTriangle(x + 4, y + 3, x + 4, y + 9, x + 9, y + 6);
+      break;
     default:
       display.drawCircle(x + 6, y + 6, 3);
       display.drawBox(x + 5, y, 2, 2);
@@ -3086,6 +4495,8 @@ void playTransition() {
 }
 
 void leaveApp() {
+  musicStop();
+  rickCleanup();
   stopTone();
   setTorch(0);
   ledOffTime = 0;
@@ -3127,6 +4538,7 @@ void setup() {
   colorSensorFound = colorSensor.begin();
   Serial.println(colorSensorFound ? "TCS34725: OK" : "TCS34725: not found");
 
+  xTaskCreate(musicTaskFunction, "music", 4096, nullptr, 2, &musicTaskHandle);
   showSplash();
   calibrateStick();
   randomSeed(micros());
