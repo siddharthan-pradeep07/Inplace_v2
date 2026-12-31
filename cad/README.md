@@ -2,7 +2,7 @@
 
  - Download the latest version from the folders ```case_bottom``` and ```case_top``` 
  - Download instructions are provided in the readme file within those folders
- - The ```case bottom``` holds the device and the ```case_top``` holds it.
+ - The ```case bottom``` holds the device and the ```case_top``` covers it.
 
 ### Print settings:
 
@@ -17,4 +17,4 @@
  - flip it and place the buttons through their holes, and the led through it's hole. 
  - Close the case with the ```case_top``` and screw it tighly with the screw.
 
- - Watch a video on the assembly here:
+ - Watch a video on the assembly here: (yet to be added)

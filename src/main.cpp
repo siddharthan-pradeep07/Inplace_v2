@@ -2166,22 +2166,22 @@ const char* doomMap[doomMapSize] = {
 };
 
 const char* doomEnemySprite[16] = {
-  "..#..........#..",
   "..##........##..",
-  "..###.####.###..",
+  "..###......###..",
+  "...###....###...",
+  "....###..###....",
+  ".....######.....",
+  "......####......",
+  "......####......",
+  "......#--#......",
+  "......####......",
+  ".....######.....",
   "...##########...",
   "..############..",
-  "..##--####--##..",
-  "..##--####--##..",
   "..############..",
-  "...#-#-##-#-#...",
-  "...##########...",
-  "..############..",
-  ".##############.",
-  "###.########.###",
-  "##..########..##",
-  "#...###..###...#",
-  "....###..###...."
+  ".....######.....",
+  ".....##..##.....",
+  ".....##..##....."
 };
 
 const char* doomCorpseSprite[16] = {
@@ -2381,7 +2381,7 @@ void doomResetPickups() {
   for (int index = 0; index < doomPickupCount; index++) {
     doomPickups[index].x = doomPickupPoints[index][0];
     doomPickups[index].y = doomPickupPoints[index][1];
-    doomPickups[index].kind = (index % 2 == 0) ? doomKindHealth : doomKindAmmo;
+    doomPickups[index].kind = (index < 3) ? doomKindHealth : doomKindAmmo;
     doomPickups[index].active = true;
   }
 }
@@ -2848,7 +2848,7 @@ void doomUpdate() {
     float deltaY = doomPlayerY - pickup.y;
     if (deltaX * deltaX + deltaY * deltaY < 0.3f) {
       if (pickup.kind == doomKindHealth && doomHealth < 100) {
-        doomHealth = min(100, doomHealth + 25);
+        doomHealth = min(100, doomHealth + 40);
         pickup.active = false;
         beep(1200, 25);
       } else if (pickup.kind == doomKindAmmo) {
