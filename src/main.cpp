@@ -5,6 +5,8 @@
 #include <U8g2lib.h>
 #include <Adafruit_TCS34725.h>
 #include <LittleFS.h>
+#include <NimBLEDevice.h>
+#include <NimBLEHIDDevice.h>
 
 const int joystickXPin = D0;
 const int joystickYPin = D1;
@@ -2166,22 +2168,22 @@ const char* doomMap[doomMapSize] = {
 };
 
 const char* doomEnemySprite[16] = {
-  "..##........##..",
-  "..###......###..",
-  "...###....###...",
-  "....###..###....",
-  ".....######.....",
   "......####......",
   "......####......",
-  "......#--#......",
   "......####......",
-  ".....######.....",
-  "...##########...",
   "..############..",
   "..############..",
+  "..##.######.##..",
+  "..##.######.##..",
+  "..##.######.##..",
+  "..##.######.##..",
+  "..##.######.##..",
   ".....######.....",
   ".....##..##.....",
-  ".....##..##....."
+  ".....##..##.....",
+  ".....##..##.....",
+  ".....##..##.....",
+  "...####..####..."
 };
 
 const char* doomCorpseSprite[16] = {
@@ -4255,6 +4257,148 @@ void rickUpdate() {
   display.sendBuffer();
 }
 
+
+
+NimBLEHIDDevice* mouseHid = nullptr;
+NimBLECharacteristic* mouseInputReport = nullptr;
+NimBLEServer* mouseServer = nullptr;
+bool mouseBleStarted = false;
+bool mouseWasConnected = false;
+bool mouseClickPending = false;
+
+static const uint8_t mouseReportMap[] = {
+  0x05, 0x01,       // Usage Page (Generic Desktop)
+  0x09, 0x02,       // Usage (Mouse)
+  0xA1, 0x01,       // Collection (Application)
+  0x85, 0x01,       // Report ID 1
+  0x09, 0x01,       // Usage (Pointer)
+  0xA1, 0x00,       // Collection (Physical)
+  0x05, 0x09,       // Usage Page (Button)
+  0x19, 0x01,       // Usage Minimum (Button 1)
+  0x29, 0x03,       // Usage Maximum (Button 3)
+  0x15, 0x00,       // Logical Minimum (0)
+  0x25, 0x01,       // Logical Maximum (1)
+  0x95, 0x03,       // Report Count (3)
+  0x75, 0x01,       // Report Size (1)
+  0x81, 0x02,       // Input (Data, Variable, Absolute)
+  0x95, 0x01,       // Report Count (1)
+  0x75, 0x05,       // Report Size (5)
+  0x81, 0x01,       // Input (Constant)
+  0x05, 0x01,       // Usage Page (Generic Desktop)
+  0x09, 0x30,       // Usage (X)
+  0x09, 0x31,       // Usage (Y)
+  0x09, 0x38,       // Usage (Wheel)
+  0x15, 0x81,       // Logical Minimum (-127)
+  0x25, 0x7F,       // Logical Maximum (127)
+  0x75, 0x08,       // Report Size (8)
+  0x95, 0x03,       // Report Count (3)
+  0x81, 0x06,       // Input (Data, Variable, Relative)
+  0xC0,             // End Collection
+  0xC0              // End Collection
+};
+
+void mouseSendReport(uint8_t buttons, int8_t moveX, int8_t moveY) {
+  if (!mouseInputReport || !mouseServer || mouseServer->getConnectedCount() == 0) {
+    return;
+  }
+
+  uint8_t report[4] = {
+    buttons,
+    (uint8_t)moveX,
+    (uint8_t)moveY,
+    0
+  };
+
+  mouseInputReport->setValue(report, sizeof(report));
+  mouseInputReport->notify();
+}
+
+void mouseInit() {
+  mouseClickPending = false;
+  if (!mouseBleStarted) {
+    NimBLEDevice::init("INPLACE V2");
+
+    NimBLEDevice::setSecurityAuth(true, false, true);
+
+    mouseServer = NimBLEDevice::createServer();
+    mouseHid = new NimBLEHIDDevice(mouseServer);
+
+    mouseInputReport = mouseHid->getInputReport(1);
+    mouseHid->setManufacturer("INPLACE");
+    mouseHid->setPnp(0x02, 0x303A, 0x1001, 0x0100);
+    mouseHid->setHidInfo(0x00, 0x01);
+    mouseHid->setReportMap((uint8_t*)mouseReportMap, sizeof(mouseReportMap));
+    mouseHid->setBatteryLevel(100);
+
+    mouseServer->start();
+
+    NimBLEAdvertising* advertising = NimBLEDevice::getAdvertising();
+
+    advertising->setAppearance(0x03C2);
+    advertising->addServiceUUID(mouseHid->getHidService()->getUUID());
+    advertising->setName("INPLACE V2");
+    advertising->enableScanResponse(true);
+    bool advertisingStarted = advertising->start();
+
+    Serial.println(advertisingStarted
+        ? "BLE advertising started successfully"
+        : "BLE advertising FAILED");
+
+    mouseBleStarted = true;
+  } else if (NimBLEDevice::getAdvertising() &&
+             !NimBLEDevice::getAdvertising()->isAdvertising() &&
+             mouseServer->getConnectedCount() == 0) {
+    NimBLEDevice::startAdvertising();
+  }
+
+  mouseWasConnected = mouseServer && mouseServer->getConnectedCount() > 0;
+  beep(1300, 35);
+}
+
+void mouseUpdate() {
+  bool connected = mouseServer && mouseServer->getConnectedCount() > 0;
+
+  if (connected != mouseWasConnected) {
+    mouseWasConnected = connected;
+    beep(connected ? 1600 : 700, 35);
+  }
+
+  int moveX = 0;
+  int moveY = 0;
+
+  if (abs(stickX) > joystickDeadZone) {
+    moveX = map(constrain(stickX, -2048, 2048), -2048, 2048, -12, 12);
+  }
+  if (abs(stickY) > joystickDeadZone) {
+    moveY = map(constrain(stickY, -2048, 2048), -2048, 2048, -12, 12);
+  }
+
+  if (moveX != 0 || moveY != 0) {
+    mouseSendReport(0, moveX, moveY);
+  }
+
+  if (buttonPressedEvent) {
+    mouseClickPending = true;
+  }
+  if (mouseClickPending && !buttonDown && !longPressHandled) {
+    mouseSendReport(1, 0, 0);
+    delay(18);
+    mouseSendReport(0, 0, 0);
+    mouseClickPending = false;
+  }
+
+  display.clearBuffer();
+  drawHeader("Hacker", connected ? "CONNECTED" : "PAIRING");
+  display.setFont(u8g2_font_ncenB10_tr);
+  drawCentered(30, connected ? "MOUSE READY" : "Hack");
+  display.setFont(u8g2_font_5x7_tr);
+  drawCentered(43, "INPLACE V2");
+  drawCentered(55, "PRESS: LEFT CLICK");
+  drawCentered(63, "HOLD: BACK TO MENU");
+  display.sendBuffer();
+}
+
+
 typedef void (*AppFunction)();
 
 struct MenuItem {
@@ -4266,6 +4410,7 @@ struct MenuItem {
 };
 
 MenuItem menuItems[] = {
+  {"Hack", "TOOLS", 23, mouseInit, mouseUpdate},
   {"Torch", "TOOLS", 0, torchInit, torchUpdate},
   {"Stopwatch", "TOOLS", 1, stopwatchInit, stopwatchUpdate},
   {"Dice Roller", "TOOLS", 2, diceInit, diceUpdate},
@@ -4428,6 +4573,11 @@ void drawIcon(int iconId, int x, int y) {
     case 22:
       display.drawFrame(x, y + 1, 12, 10);
       display.drawTriangle(x + 4, y + 3, x + 4, y + 9, x + 9, y + 6);
+      break;
+    case 23:
+      display.drawCircle(x + 6, y + 6, 5);
+      display.drawBox(x + 4, y + 4, 4, 4);
+      display.drawLine(x + 6, y + 1, x + 6, y + 11);
       break;
     default:
       display.drawCircle(x + 6, y + 6, 3);
